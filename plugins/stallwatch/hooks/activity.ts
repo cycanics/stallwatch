@@ -242,12 +242,15 @@ export function needsFork(a: Activity): boolean {
   return a.state !== 'active'
 }
 
-// macOS: `nettop -L 1 -n -x -m tcp -J bytes_in`, CSV. A process row names
-// it as `<name>.<pid>`; the rows of its sockets follow, each named
+// macOS: `nettop -L 1 -n -x -m tcp -J bytes_in`, CSV. The header names the
+// columns; the row's name is the column whose header is empty (the first
+// with -J, the second after `time` without). A process row names it as
+// `<name>.<pid>`; the rows of its sockets follow, each named
 // `tcp4 <local><-><peer>` (or tcp6). Per pid, per socket: bytes received.
 export function parseNettop(text: string): Map<number, Map<string, number>> {
   const out = new Map<number, Map<string, number>>()
   let col = -1
+  let nameCol = 1
   let pid = 0
   for (const raw of text.split('\n')) {
     const line = raw.trim()
@@ -256,14 +259,16 @@ export function parseNettop(text: string): Map<number, Map<string, number>> {
     const at = f.indexOf('bytes_in')
     if (at >= 0) {
       col = at
+      nameCol = Math.max(0, f.findIndex(h => h.trim() === ''))
       pid = 0
       continue
     }
     if (col < 0) continue
-    const name = (f[1] ?? '').trim()
+    const name = (f[nameCol] ?? '').trim()
     if (name.includes('<->')) {
-      const bytes = Number(f[col])
-      if (pid > 0 && Number.isFinite(bytes)) {
+      const raw = (f[col] ?? '').trim()
+      const bytes = Number(raw)
+      if (pid > 0 && raw !== '' && Number.isFinite(bytes)) {
         const sockets = out.get(pid) ?? new Map<string, number>()
         sockets.set(name.replace(/^\S+\s+/, ''), bytes)
         out.set(pid, sockets)

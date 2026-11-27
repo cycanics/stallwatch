@@ -166,6 +166,10 @@ test('nettop CSV: per process, per socket, the bytes received', async () => {
   expect([...(m.get(77) ?? new Map()).entries()]).toEqual([['127.0.0.1:8080<->127.0.0.1:50123', 9]])
   expect(m.has(1)).toBe(false)
   expect(parseNettop('garbage\n').size).toBe(0)
+  // with -J the time column is left out: the name comes first (as macos-latest prints it)
+  const j = parseNettop([',bytes_in,', 'launchd.1,0,', 'tcp6 *.22<->*.*,,', 'curl.4242,70000,', 'tcp4 127.0.0.1:50123<->127.0.0.1:8080,65536,'].join('\n'))
+  expect([...(j.get(4242) ?? new Map()).entries()]).toEqual([['127.0.0.1:50123<->127.0.0.1:8080', 65536]])
+  expect([...(j.get(1) ?? new Map()).entries()]).toEqual([]) // a listening socket with no count
 })
 
 test('lsof -F: both ends of an anonymous pipe give the same key, a named pipe its path', async () => {
