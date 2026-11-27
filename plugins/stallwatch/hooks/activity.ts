@@ -1,5 +1,5 @@
 // Process activity: what moves beneath a session's tool calls, read from
-// /proc, and whether that is enough to leave the diagnosing fork alone.
+// /proc, and whether that is enough to leave the checker alone.
 // Pure: reading /proc and running commands is probe.ts.
 
 export type Proc = { pid: number; ppid: number; args: string }
@@ -235,7 +235,7 @@ export function classify(prev: Snap, cur: Snap, t: Thresholds): Activity {
   return a
 }
 
-// The fork is left alone while the processes are busy and the output (where
+// The checker is left alone while the processes are busy and the output (where
 // there is a file to show it) is moving: that agent is waiting on work that
 // is going on. Idle, nothing, or a pipe that swallows its input: look.
 export function needsFork(a: Activity): boolean {

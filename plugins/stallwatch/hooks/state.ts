@@ -26,7 +26,7 @@ export type AgentState = {
   last?: { verdict: string; summary: string; at: number } // the model's last verdict on it
   checking: boolean
   checks: number // model checks of it in this session
-  costUsd: number // what they cost, as the forks reported it
+  tokens: number // what they used, from the checks' own usage
   streak: number // model checks in a row of the same quiet wait (no activity in between)
   streakMark?: number // lastAct of that wait
   limitTold: boolean // the check limit was reported
@@ -53,7 +53,7 @@ export type Config = {
 export const MAIN = 'main'
 
 export function newState(key: string, now: number, agentId?: string): AgentState {
-  return { key, agentId, busy: false, lastAct: now, nextCheckAt: 0, checking: false, checks: 0, costUsd: 0, streak: 0, limitTold: false, calls: new Map(), waiting: new Map() }
+  return { key, agentId, busy: false, lastAct: now, nextCheckAt: 0, checking: false, checks: 0, tokens: 0, streak: 0, limitTold: false, calls: new Map(), waiting: new Map() }
 }
 
 // The streak of model checks this one is part of: the same quiet wait as

@@ -24,8 +24,8 @@ export type Options = {
   backoff_factor: number
   backoff_max_secs: number
   max_checks_per_agent: number
-  fork_timeout_secs: number
-  claude_bin: string
+  check_timeout_secs: number
+  check_model: string
   on_stalled: string
   stop_stalled_subagents: boolean
   model_only_platforms: boolean
@@ -48,8 +48,8 @@ export const OPTIONS: Record<keyof Options, OptionSpec> = {
   backoff_factor: { type: 'number', min: 1, max: 10, what: 'each further model check of the same quiet wait comes this many times later (1 = no backoff)' },
   backoff_max_secs: { type: 'number', min: 60, max: 86400, what: 'the backoff stops growing at this gap' },
   max_checks_per_agent: { type: 'number', min: 0, max: 10000, what: 'model checks of one agent in this session, at most (0 = no limit)' },
-  fork_timeout_secs: { type: 'number', min: 10, max: 600, what: 'the diagnosing fork is killed after this (global only)' },
-  claude_bin: { type: 'string', what: 'command that starts the fork (global only)' },
+  check_timeout_secs: { type: 'number', min: 10, max: 600, what: 'the checking subagent is stopped after this (global only)' },
+  check_model: { type: 'string', what: 'model of the checking subagent: an alias (haiku, sonnet, opus), a full id, or inherit (global only)' },
   on_stalled: { type: 'string', what: 'absolute path of the handler command; empty for none (global only)' },
   stop_stalled_subagents: { type: 'boolean', what: 'also stop a subagent judged stalled' },
   model_only_platforms: { type: 'boolean', what: 'where there is no process probe (Windows, other systems): watch anyway, every check by the model (global only)' },

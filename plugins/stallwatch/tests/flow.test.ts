@@ -2,14 +2,14 @@ import { expect, test } from 'claude-code/testing'
 import { internals, register } from '../hooks/register'
 
 // The check-and-tell flow of the module, driven through its own hooks with a
-// stand-in `$`: the fork (`claude -p`) is never run, its answer is canned;
-// `ps` and /proc are canned too.
+// stand-in `$`: the checker subagent is never run, its answer is canned and
+// arrives as its `turn.complete`; `ps` and /proc are canned too.
 
 const OPTS = {
   enabled: true, quiet_secs: 180, wait_quiet_secs: 600, probe_secs: 10, probe_recheck_secs: 60, busy_check_secs: 1800,
   min_cpu_ticks: 5, min_disk_bytes: 4096, min_net_bytes: 1024, recheck_cap_secs: 300, min_gap_secs: 300,
   backoff_factor: 2, backoff_max_secs: 3600, max_checks_per_agent: 20,
-  fork_timeout_secs: 120, claude_bin: 'claude', on_stalled: '', stop_stalled_subagents: false, model_only_platforms: false,
+  check_timeout_secs: 120, check_model: 'haiku', on_stalled: '', stop_stalled_subagents: false, model_only_platforms: false,
 }
 
 type World = {
@@ -20,13 +20,21 @@ type World = {
   verdict: string
   roster: any[]
   handlerExit: number
+  silent: boolean // the checker never ends
+  early: boolean // the checker ends before its spawn resolves
+}
+
+// Lets every pending continuation run: a chain of resolved promises, long
+// enough for the module's awaits between a spawn and its end.
+async function flush(hops = 20): Promise<void> {
+  for (let i = 0; i < hops; i++) await Promise.resolve()
 }
 
 function harness(opts: Partial<typeof OPTS> = {}, w: Partial<World> = {}) {
-  const world: World = { sysname: 'Linux', version: '2.1.332', python: true, busy: false, verdict: 'stalled', roster: [], handlerExit: 1, ...w }
+  const world: World = { sysname: 'Linux', version: '2.1.332', python: true, busy: false, verdict: 'stalled', roster: [], handlerExit: 1, silent: false, early: false, ...w }
   let now = 1_000_000
   internals.setClock(() => now)
-  const seen = { forks: [] as string[][], submits: [] as string[], sends: [] as any[], aborts: [] as any[], agentCalls: [] as any[], toasts: [] as string[], handlers: 0, every: 0 }
+  const seen = { forks: [] as any[], registered: [] as any[], timers: [] as (() => void)[], gateRuns: [] as any[], submits: [] as string[], sends: [] as any[], aborts: [] as any[], agentCalls: [] as any[], toasts: [] as string[], handlers: 0, every: 0 }
   let cpu = 0
   const store = new Map<string, unknown>()
   const handlers = new Map<string, any>()
@@ -44,18 +52,23 @@ function harness(opts: Partial<typeof OPTS> = {}, w: Partial<World> = {}) {
       machine: async () => ({ sysname: world.sysname }),
       info: async () => ({ scratchpadDir: '/tmp/claude-1/p/sess-1/scratchpad' }),
       send: async (m: any) => void seen.sends.push(m),
+      messages: async (_a?: any) => [
+        { role: 'user', text: 'Wait for the fifo reader.', toolUses: [] },
+        { role: 'assistant', text: 'Running it.', toolUses: [{ name: 'Bash', input: { command: 'cat < /tmp/fifo' } }] },
+      ],
     },
     plugin: { root: '/plugin' },
     process: {
       hookEnv: async () => ({ CLAUDE_PID: '100' }),
-      run: async (argv: string[]) => {
+      run: async (argv: string[], opts?: any) => {
         const cmd = argv[0]
-        if (cmd === 'python3') return { exitCode: world.python ? 0 : 127, stdout: '', stderr: '' }
-        if (cmd === 'claude') {
-          seen.forks.push(argv)
-          const answer = JSON.stringify({ verdict: world.verdict, summary: 'cat waits on a fifo nobody writes', next_check_secs: 300 })
-          return { exitCode: 0, stdout: JSON.stringify([{ type: 'system' }, { type: 'result', result: answer, total_cost_usd: 0.12 }]), stderr: '' }
+        if (cmd === 'python3' && String(argv[1]).endsWith('stallwatch-gate.py')) {
+          const input = JSON.parse(String(opts?.stdin ?? '{}'))
+          seen.gateRuns.push(input)
+          const ok = input.tool_name !== 'Bash' || /^(ps|ls|tail)\b/.test(String(input.tool_input?.command))
+          return { exitCode: ok ? 0 : 2, stdout: '', stderr: ok ? '' : 'diagnose-only: refused' }
         }
+        if (cmd === 'python3') return { exitCode: world.python ? 0 : 127, stdout: '', stderr: '' }
         if (cmd === 'ps') return { exitCode: 0, stdout: '100 1 claude\n200 100 /bin/bash -c eval cat < /tmp/fifo\n201 200 cat\n', stderr: '' }
         if (cmd === '/handler') {
           seen.handlers++
@@ -76,6 +89,10 @@ function harness(opts: Partial<typeof OPTS> = {}, w: Partial<World> = {}) {
     },
     clock: {
       every: (_ms: number, _fn: () => void) => void seen.every++,
+      after: (_ms: number, fn: () => void) => {
+        seen.timers.push(fn)
+        return { cancel: () => undefined }
+      },
       sleep: async (ms: number) => {
         now += ms
       },
@@ -89,7 +106,24 @@ function harness(opts: Partial<typeof OPTS> = {}, w: Partial<World> = {}) {
     ui: { toast: (t: string) => void seen.toasts.push(t), log: () => undefined },
     prompt: { submit: async (m: any) => void seen.submits.push(m.text) },
     turn: { abort: async (m: any) => void seen.aborts.push(m) },
-    agent: { list: async () => world.roster, call: async (m: any) => void seen.agentCalls.push(m) },
+    agent: {
+      list: async () => world.roster,
+      call: async (m: any) => void seen.agentCalls.push(m),
+      register: async (spec: any) => {
+        seen.registered.push(spec)
+        return { agent: 'stallwatch:' + spec.name }
+      },
+      spawn: async (m: any) => {
+        seen.forks.push(m)
+        const agentId = 'chk' + seen.forks.length
+        const answer = JSON.stringify({ verdict: world.verdict, summary: 'cat waits on a fifo nobody writes', next_check_secs: 300 })
+        const usage = { input_tokens: 10, cache_creation_input_tokens: 5000, cache_read_input_tokens: 6000, output_tokens: 990 }
+        const end = () => handlers.get('turn.complete')($, { agentId, answer, usage }, async (e: any) => e)
+        if (world.early && !world.silent) await end() // its end is heard before the spawn resolves
+        else if (!world.silent) void flush().then(end)
+        return { model: 'claude-haiku-5-5', agentId }
+      },
+    },
     config: { set: async () => ({}) },
   }
   register(on, { ...OPTS, ...opts } as any)
@@ -107,13 +141,21 @@ function harness(opts: Partial<typeof OPTS> = {}, w: Partial<World> = {}) {
     turnComplete: (agentId?: string) => handlers.get('turn.complete')($, { agentId }, next),
     stop: (tasks: any[], agentId?: string) => handlers.get('classic.Stop')($, { agent_id: agentId, background_tasks: tasks }, next),
     command: (args: string) => handlers.get('command.run')($, { args }, next),
+    toolCall: (e: any) => handlers.get('tool.call')($, e, async (x: any) => ({ result: 'ran', ran: x })),
     tick: () => internals.tick($),
   }
 }
 
-test('an idle wait in a running turn: the fork runs read-only, and on stalled the main turn is told then cancelled', async () => {
+test('an idle wait in a running turn: the read-only checker is spawned with the conversation, and on stalled the main turn is told then cancelled', async () => {
   const h = harness()
   await h.start()
+  const spec = h.seen.registered[0]
+  expect(spec.tools).toEqual(['Read', 'Grep', 'Glob', 'Bash'])
+  for (const t of ['Write', 'Edit', 'NotebookEdit', 'Agent']) expect(spec.disallowedTools.includes(t)).toBe(true)
+  expect(spec.model).toBe('haiku')
+  const gate = spec.hooks.PreToolUse[0].hooks[0]
+  expect(gate.onFailure).toBe('block')
+  expect(gate.command).toContain('/plugin/scripts/stallwatch-gate.py')
   await h.turnStart()
   h.advance(170_000)
   await h.tick()
@@ -121,20 +163,58 @@ test('an idle wait in a running turn: the fork runs read-only, and on stalled th
   h.advance(20_000)
   await h.tick()
   expect(h.seen.forks.length).toBe(1)
-  const argv = h.seen.forks[0] as string[]
-  const mode = argv[argv.indexOf('--permission-mode') + 1]
-  expect(mode).toBe('dontAsk')
-  expect(argv.includes('bypassPermissions')).toBe(false)
-  expect(argv[argv.indexOf('--tools') + 1]).toBe('Read,Grep,Glob,Bash')
-  expect(argv.includes('--strict-mcp-config')).toBe(true)
-  const settings = JSON.parse(argv[argv.indexOf('--settings') + 1] as string)
-  const gate = settings.hooks.PreToolUse[0].hooks[0]
-  expect(gate.onFailure).toBe('block')
-  expect(gate.command).toContain('/plugin/scripts/stallwatch-gate.py')
-  for (const t of ['Write', 'Edit', 'NotebookEdit']) expect(settings.permissions.deny.includes(t)).toBe(true)
+  const spawn = h.seen.forks[0]
+  expect(spawn.subagentType).toBe('stallwatch:checker')
+  expect(spawn.prompt).toContain('[task] Wait for the fifo reader.')
+  expect(spawn.prompt).toContain('[tool Bash] cat < /tmp/fifo -> (no result yet)')
   expect(h.seen.submits.length).toBe(1)
   expect(h.seen.submits[0]).toContain('judged it stalled')
   expect(h.seen.aborts).toEqual([{ turnId: 't1' }])
+  expect(internals.agents.has('chk1')).toBe(false) // the checker is not watched
+})
+
+test('a checker that ends before its spawn resolves is still heard', async () => {
+  const h = harness({}, { early: true })
+  await h.start()
+  await h.turnStart()
+  h.advance(200_000)
+  await h.tick()
+  expect(h.seen.forks.length).toBe(1)
+  expect(h.seen.submits.length).toBe(1)
+  expect(internals.agents.has('chk1')).toBe(false)
+})
+
+test("the checker's calls go through the gate; every other agent's calls pass untouched", async () => {
+  const h = harness({}, { silent: true })
+  await h.start()
+  await h.turnStart()
+  h.advance(200_000)
+  void h.tick()
+  await flush(2000)
+  expect(h.seen.forks.length).toBe(1)
+  expect((await h.toolCall({ tool: 'Bash', command: 'ps -eo pid,cmd', agentId: 'chk1' })).result).toBe('ran')
+  expect((await h.toolCall({ tool: 'Bash', command: 'rm -rf /', agentId: 'chk1' })).deny).toContain('refused')
+  expect((await h.toolCall({ tool: 'Write', file_path: '/x', content: '', agentId: 'chk1' })).deny).toContain('not one of its tools')
+  expect(h.seen.gateRuns.map((g: any) => g.tool_input.command)).toEqual(['ps -eo pid,cmd', 'rm -rf /'])
+  expect(h.seen.gateRuns[0].tool_input.agentId).toBe(undefined) // the gate gets the tool's own input
+  expect((await h.toolCall({ tool: 'Bash', command: 'rm -rf build', agentId: 'other' })).result).toBe('ran')
+  expect((await h.toolCall({ tool: 'Write', file_path: '/x', content: '' })).result).toBe('ran')
+  expect(h.seen.gateRuns.length).toBe(2)
+})
+
+test('a checker that does not finish is stopped after the timeout, and the verdict is unknown', async () => {
+  const h = harness({}, { silent: true })
+  await h.start()
+  await h.turnStart()
+  h.advance(200_000)
+  const done = h.tick()
+  await flush(2000)
+  expect(h.seen.timers.length).toBe(1)
+  ;(h.seen.timers[0] as () => void)()
+  await done
+  expect(h.seen.agentCalls).toEqual([{ tool: 'TaskStop', input: { task_id: 'chk1' } }])
+  expect(internals.agents.get('main')?.last?.verdict).toBe('unknown')
+  expect(h.seen.submits.length + h.seen.aborts.length).toBe(0)
 })
 
 test('busy processes: no fork, probed again soon', async () => {
@@ -244,9 +324,9 @@ test('the same quiet wait backs off, and the check limit stops the checks', asyn
   expect(gaps.map(g => g >= 5 && g <= 6 ? 5 : g >= 10 && g <= 11 ? 10 : g >= 20 && g <= 21 ? 20 : g)).toEqual([5, 10, 20])
   expect(h.seen.toasts.some(t => t.includes('reached 4 model checks'))).toBe(true)
   const status = (await h.command('')).text as string
-  expect(status).toContain('4/4 checks ($0.48)')
+  expect(status).toContain('4/4 checks (48k tokens)')
   expect(status).toContain('(limit reached)')
-  expect(status).toContain('Model checks this session: 4, $0.48')
+  expect(status).toContain('Model checks this session: 4, 48k tokens on haiku')
 })
 
 test('activity between checks starts a new wait: no backoff carried over', async () => {
@@ -266,7 +346,7 @@ test('activity between checks starts a new wait: no backoff carried over', async
   expect(a?.streak).toBe(1)
 })
 
-test('without python3 no fork is started: the gate could not run', async () => {
+test('without python3 no checker is started: the gate could not run', async () => {
   const h = harness({}, { python: false })
   await h.start()
   await h.turnStart()

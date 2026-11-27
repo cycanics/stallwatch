@@ -7,7 +7,7 @@ const G: Options = {
   enabled: true, quiet_secs: 180, wait_quiet_secs: 600, probe_secs: 10, probe_recheck_secs: 60, busy_check_secs: 1800,
   min_cpu_ticks: 5, min_disk_bytes: 4096, min_net_bytes: 1024, recheck_cap_secs: 300, min_gap_secs: 300,
   backoff_factor: 2, backoff_max_secs: 3600, max_checks_per_agent: 20,
-  fork_timeout_secs: 120, claude_bin: 'claude', on_stalled: '', stop_stalled_subagents: false, model_only_platforms: false,
+  check_timeout_secs: 120, check_model: 'haiku', on_stalled: '', stop_stalled_subagents: false, model_only_platforms: false,
 }
 const global = { kind: 'global' } as const
 const local = { kind: 'main' } as const
@@ -37,9 +37,9 @@ test('what cannot be set is refused with the reason', async () => {
   expect(msg('set quiet_secs soon')).toContain('is a number')
   expect(msg('set quiet_secs')).toContain('needs a value')
   expect(msg('set nothing 1')).toContain('unknown option')
-  expect(msg('set claude_bin x')).toContain('global only: add --global') // a global option is not local
-  expect(msg('set claude_bin x --agent a1')).toContain('global only')
-  expect(msg('set fork_timeout_secs 60')).toContain('global only')
+  expect(msg('set check_model x')).toContain('global only: add --global') // a global option is not local
+  expect(msg('set check_model x --agent a1')).toContain('global only')
+  expect(msg('set check_timeout_secs 60')).toContain('global only')
   expect(msg('set stop_stalled_subagents maybe')).toContain('true or false')
   expect(msg('reset --global')).toContain('clears this conversation')
   expect(msg('--agent')).toContain('needs a agent id')
@@ -70,12 +70,12 @@ test('the status shows the global settings, the overrides, and each agent with w
     toConfig(G),
     ov,
     [
-      { label: 'main conversation', state: 'running turn', quietMs: 5000, nextCheckInMs: 0, differs: '', watched: true, checks: 0, maxChecks: 20, costUsd: 0 },
-      { label: 'agent a1', type: 'general-purpose', state: 'resting', quietMs: 900000, nextCheckInMs: 0, differs: 'enabled=false', watched: false, checks: 3, maxChecks: 20, costUsd: 0.42, last: { verdict: 'working', summary: 'building', atMs: 0 } },
+      { label: 'main conversation', state: 'running turn', quietMs: 5000, nextCheckInMs: 0, differs: '', watched: true, checks: 0, maxChecks: 20, tokens: 0 },
+      { label: 'agent a1', type: 'general-purpose', state: 'resting', quietMs: 900000, nextCheckInMs: 0, differs: 'enabled=false', watched: false, checks: 3, maxChecks: 20, tokens: 23456, last: { verdict: 'working', summary: 'building', atMs: 0 } },
     ],
     120000,
   )
-  for (const w of ['On.', 'quiet for 180s', 'Overrides (this conversation):', 'agent a1: enabled=false', 'type Explore: quiet_secs=60', '- main conversation: running turn', '(not watched)', '{enabled=false}', 'last verdict working 2 min ago: building', '3/20 checks ($0.42)', 'backs off x2', 'at most 20 per agent']) {
+  for (const w of ['On.', 'quiet for 180s', 'Overrides (this conversation):', 'agent a1: enabled=false', 'type Explore: quiet_secs=60', '- main conversation: running turn', '(not watched)', '{enabled=false}', 'last verdict working 2 min ago: building', '3/20 checks (23k tokens)', 'backs off x2', 'at most 20 per agent']) {
     expect(t.includes(w)).toBe(true)
   }
   expect(statusText(false, toConfig(G), emptyOverrides(), [], 0)).toContain('Off globally')

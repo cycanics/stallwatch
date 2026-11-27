@@ -43,7 +43,7 @@ jobs:
       - name: Validate the plugin
         run: claude plugin validate plugins/stallwatch
 
-      - name: TypeScript tests (check-and-tell flow with a mocked fork, parsers, settings)
+      - name: TypeScript tests (check-and-tell flow with a mocked checker, parsers, settings)
         run: claude plugin test plugins/stallwatch
 
       - name: Gate tests

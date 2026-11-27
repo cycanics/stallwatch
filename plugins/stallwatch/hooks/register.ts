@@ -1,5 +1,5 @@
 import type { Register } from 'claude-code'
-import { forkCostUsd, parseDiagnosis } from './diagnosis'
+import { parseDiagnosis, tokensOf } from './diagnosis'
 import type { Diagnosis } from './diagnosis'
 import { needsFork } from './activity'
 import { helpText, parseCommand, scopeName, statusText } from './command'
@@ -8,19 +8,21 @@ import { clearOverride, effectiveOptions, emptyOverrides, readOverrides, setOver
 import type { Options, Overrides } from './config'
 import { MIN_VERSION, platformOf, versionOk } from './platform'
 import type { Platform } from './platform'
-import { diagnosisPrompt, pingText } from './prompts'
+import { CHECKER_PROMPT, conversationSlice, diagnosisPrompt, pingText } from './prompts'
 import { findTasksDir, ownPid, probe } from './probe'
 import type { ProbeHost } from './probe'
 import { MAIN, atCheckLimit, backoffGapMs, busyLimitMs, isCandidate, newState, nextStreak } from './state'
 import type { AgentState, Call, WaitTask } from './state'
 import { oneLine, summarizeInput } from './util'
+import { tokenText } from './command'
 
 // One module, one session. Every agent of the session (the main
 // conversation, subagents, subagents of subagents, teammates) is tracked the
 // same way: it has a running turn, or it has not. A running turn with no
-// activity for the quiet time is looked at by a throwaway fork of the
-// session that may only read; a "stalled" verdict goes to an operator
-// command if one is set, else to the agent (to the parent of a subagent).
+// activity for the quiet time is looked at by a read-only subagent of this
+// mod's own (the checker), given a cut of that agent's conversation; a
+// "stalled" verdict goes to an operator command if one is set, else to the
+// agent (to the parent of a subagent).
 
 const agents = new Map<string, AgentState>()
 
@@ -29,7 +31,7 @@ let clockNow: () => number = () => Date.now()
 
 function freshRun() {
   return {
-    off: false, // this is a diagnosing fork, or the watcher cannot run here: it watches nothing
+    off: false, // the watcher cannot run here: it watches nothing
     offReason: '', // why it is off, for the status
     sessionId: '',
     cwd: '',
@@ -38,12 +40,13 @@ function freshRun() {
     overrides: emptyOverrides() as Overrides,
     platform: 'other' as Platform,
     host: undefined as ProbeHost | undefined, // undefined: no probe here, every check goes to the model
-    gate: 'unknown' as 'unknown' | 'ok' | 'missing', // can python3 run the fork's read-only gate
+    gate: 'unknown' as 'unknown' | 'ok' | 'missing', // can python3 run the checker's read-only gate
+    checker: '' as string, // the checker's agent type once registered, '' when it could not be
     gateTold: false,
     stopSeen: false, // a Stop hook has run: the resting-agent check works here
     turnsDone: 0,
     checks: 0,
-    costUsd: 0,
+    tokens: 0,
   }
 }
 
@@ -68,56 +71,76 @@ function shellQuote(s: string): string {
   return "'" + s.replace(/'/g, "'\\''") + "'"
 }
 
-// What the fork may do. Two layers, each enough on its own for what it
-// covers:
-// 1. Claude Code's permission system. `dontAsk` denies every call that is
-//    not pre-approved; only Read, Grep, Glob and Bash exist in the fork
-//    (`--tools`), no MCP server is started (`--strict-mcp-config`), and the
-//    approvals are the reading tools and a few read-only programs. Deny
-//    rules for the editing tools also cover output redirection targets.
-// 2. The gate, a PreToolUse hook that refuses anything but the reading
-//    tools and read-only Bash commands. It never approves; it blocks with
-//    exit 2, and `onFailure: block` makes a gate that cannot start (no
-//    python3) or crashes block the call too.
-export const FORK_TOOLS = ['Read', 'Grep', 'Glob', 'Bash']
-export const FORK_ALLOW = [
-  'Read',
-  'Read(//**)', // reading anywhere, also for the paths of read-only Bash commands outside the working directory
-  'Grep',
-  'Glob',
-  ...['ps', 'ls', 'stat', 'tail', 'head', 'wc', 'cat', 'grep', 'pgrep', 'pstree', 'readlink', 'lsof', 'cut', 'tr', 'id', 'uptime', 'uname', 'pwd', 'du', 'df'].map(c => `Bash(${c} *)`),
-]
-export const FORK_DENY = ['Write', 'Edit', 'NotebookEdit', 'Agent', 'Task', 'WebFetch', 'WebSearch', 'Bash(rm *)', 'Bash(kill *)', 'Bash(pkill *)', 'Bash(sort *)']
+// The checker: an agent type this mod registers, hidden from the model and
+// spawned by this mod alone. What it may do is held three ways, each enough
+// on its own for what it covers:
+// 1. Its definition: only Read, Grep, Glob and Bash exist for it (`tools`),
+//    the editing and spawning tools are withheld besides. The engine refuses
+//    a call to any other tool.
+// 2. This mod's `tool.call` hook: every call of a checker runs the gate (a
+//    tool not on the list is refused without it); a gate that cannot run,
+//    or a hook that fails, refuses the call.
+// 3. The gate again, as the checker's own PreToolUse hook (`onFailure:
+//    block`), in the engine's hook path beneath every mod.
+// Its `permissionMode` is dontAsk, but a session in bypassPermissions (or
+// acceptEdits, auto) overrides a subagent's mode, so it is not counted.
+export const CHECKER = 'checker'
+export const CHECKER_TYPE = 'stallwatch:' + CHECKER
+export const CHECKER_TOOLS = ['Read', 'Grep', 'Glob', 'Bash']
+export const CHECKER_WITHHELD = ['Write', 'Edit', 'NotebookEdit', 'Agent', 'Task', 'WebFetch', 'WebSearch']
 
-export function forkSettings(root: string): string {
-  const command = 'python3 ' + shellQuote(root + '/scripts/stallwatch-gate.py')
-  return JSON.stringify({
-    permissions: { deny: FORK_DENY },
-    hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: 30, onFailure: 'block' }] }] },
-  })
+export function gateCommand(root: string): string {
+  return 'python3 ' + shellQuote(root + '/scripts/stallwatch-gate.py')
 }
 
-export function forkArgv(o: Options, sessionId: string, root: string, prompt: string): string[] {
-  return [
-    o.claude_bin,
-    '--resume',
-    sessionId,
-    '--fork-session',
-    '-p',
-    prompt,
-    '--no-session-persistence',
-    '--permission-mode',
-    'dontAsk',
-    '--tools',
-    FORK_TOOLS.join(','),
-    '--allowedTools',
-    ...FORK_ALLOW,
-    '--strict-mcp-config',
-    '--settings',
-    forkSettings(root),
-    '--output-format',
-    'json',
-  ]
+export function checkerSpec(root: string, model: string) {
+  return {
+    name: CHECKER,
+    description: 'stallwatch internal: a read-only check of a quiet agent (spawned by the stallwatch mod only)',
+    prompt: CHECKER_PROMPT,
+    tools: CHECKER_TOOLS,
+    disallowedTools: CHECKER_WITHHELD,
+    model: model.trim() || 'haiku',
+    permissionMode: 'dontAsk',
+    maxTurns: 8,
+    omitClaudeMd: true,
+    background: true as const,
+    hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: gateCommand(root), timeout: 30, onFailure: 'block' }] }] },
+  }
+}
+
+// The checkers running now, by agent id, and what each one's end resolves.
+const checkers = new Map<string, (end: { answer: string; usage: unknown }) => void>()
+const ended = new Map<string, { answer: string; usage: unknown }>() // an end heard before the spawn resolved
+const checkerIds = new Set<string>() // every checker of this module's life: their loops are never watched
+const ignored = (agentId: string | undefined) => !!agentId && checkerIds.has(agentId)
+let spawning = 0 // spawns not yet resolved: their first calls may come before the id is known
+
+// Whether a loop is a checker's. While a spawn is unresolved, the roster says.
+async function isChecker($: any, agentId: string | undefined): Promise<boolean> {
+  if (!agentId) return false
+  if (checkers.has(agentId)) return true
+  if (spawning === 0) return false
+  try {
+    const info = (await $.agent.list()).find((x: any) => x.id === agentId)
+    return info?.type === CHECKER_TYPE
+  } catch {
+    return true // cannot tell while a checker starts: held to the gate
+  }
+}
+
+// Layer 2: the gate, run on the call as PreToolUse would get it. Undefined
+// lets the call go on; a text refuses it.
+async function gateRefusal($: any, e: any): Promise<string | undefined> {
+  if (!CHECKER_TOOLS.includes(e.tool)) return `stallwatch checker: ${e.tool} is not one of its tools`
+  const { tool, tool_use_id, agentId, requestMeta, ...input } = e
+  try {
+    const r = await $.process.run(['python3', run.root + '/scripts/stallwatch-gate.py'], { stdin: JSON.stringify({ tool_name: tool, tool_input: input }), timeoutMs: 30000 })
+    if (r.exitCode === 0) return undefined
+    return 'stallwatch checker: ' + oneLine(r.stderr || 'refused by the read-only gate', 300)
+  } catch (err) {
+    return 'stallwatch checker: the read-only gate could not run: ' + oneLine(String(err), 120)
+  }
 }
 
 async function who($: any, a: AgentState): Promise<{ label: string; parentId?: string; kind: string }> {
@@ -135,7 +158,7 @@ async function who($: any, a: AgentState): Promise<{ label: string; parentId?: s
 }
 
 // The gate needs python3 (3.8 or later). Without it every tool call of the
-// fork would be blocked, so no fork is started at all.
+// checker would be refused, so no checker is started at all.
 async function gateReady($: any): Promise<boolean> {
   if (run.gate === 'unknown') {
     try {
@@ -148,20 +171,58 @@ async function gateReady($: any): Promise<boolean> {
   return run.gate === 'ok'
 }
 
-async function diagnose($: any, prompt: string, o: Options): Promise<Diagnosis & { costUsd: number }> {
-  const cap = o.recheck_cap_secs
+// The agent's own conversation, cut; '' when the session cannot read it.
+async function conversationOf($: any, agentId: string | undefined): Promise<string> {
   try {
-    const r = await $.process.run(forkArgv(o, run.sessionId, run.root, prompt), {
-      cwd: run.cwd,
-      timeoutMs: o.fork_timeout_secs * 1000,
-      env: { STALLWATCH_FORK: '1' },
-    })
-    const costUsd = forkCostUsd(r.stdout)
-    if (r.exitCode !== 0) return { verdict: 'unknown', summary: 'the check failed: ' + oneLine(r.stderr || r.stdout, 160), nextCheckSecs: cap, costUsd }
-    return { ...parseDiagnosis(r.stdout, cap), costUsd }
-  } catch (err) {
-    return { verdict: 'unknown', summary: 'the check did not finish: ' + oneLine(String(err), 160), nextCheckSecs: cap, costUsd: 0 }
+    const rows = agentId ? await $.session.messages({ agentId }) : await $.session.messages()
+    return Array.isArray(rows) ? conversationSlice(rows) : ''
+  } catch {
+    return ''
   }
+}
+
+// One check: a checker is spawned with the prompt and its end is awaited, up
+// to the timeout; then it is stopped.
+async function diagnose($: any, prompt: string, o: Options): Promise<Diagnosis & { tokens: number }> {
+  const cap = o.recheck_cap_secs
+  const unknown = (summary: string, tokens = 0) => ({ verdict: 'unknown' as const, summary, nextCheckSecs: cap, tokens })
+  if (!run.checker) return unknown('not checked: the checker agent could not be registered')
+  let id: string | undefined
+  spawning += 1
+  try {
+    const r = await $.agent.spawn({ subagentType: run.checker, description: 'stallwatch check', prompt })
+    if (r?.deny || !r?.agentId) return unknown('the check could not start: ' + oneLine(String(r?.deny ?? 'no agent'), 160))
+    id = r.agentId as string
+    checkerIds.add(id)
+  } catch (err) {
+    return unknown('the check could not start: ' + oneLine(String(err), 160))
+  } finally {
+    spawning -= 1
+  }
+  const early = id ? ended.get(id) : undefined
+  if (spawning === 0) ended.clear() // ends of other agents heard while spawning
+  const agentId = id as string
+  agents.delete(agentId) // a checker is not watched
+  const end = await new Promise<{ answer: string; usage: unknown } | undefined>(resolve => {
+    if (early) {
+      resolve(early)
+      return
+    }
+    const timer = $.clock.after(o.check_timeout_secs * 1000, () => {
+      checkers.delete(agentId)
+      resolve(undefined)
+    })
+    checkers.set(agentId, v => {
+      timer?.cancel?.()
+      checkers.delete(agentId)
+      resolve(v)
+    })
+  })
+  if (!end) {
+    await $.agent.call({ tool: 'TaskStop', input: { task_id: agentId } }).catch(() => undefined)
+    return unknown(`the check did not finish in ${o.check_timeout_secs}s`)
+  }
+  return { ...parseDiagnosis(end.answer, cap), tokens: tokensOf(end.usage) }
 }
 
 // Tell an agent. The main conversation takes a prompt. A subagent is sent a
@@ -238,9 +299,11 @@ async function check($: any, a: AgentState): Promise<void> {
     $.ui.toast('Stale detected, checking...')
     a.checks += 1
     run.checks += 1
-    const diagnosis = await diagnose($, diagnosisPrompt({ who: w.label, quietMs: now - a.lastAct, now, calls, waiting }), o)
-    a.costUsd += diagnosis.costUsd
-    run.costUsd += diagnosis.costUsd
+    const conversation = await conversationOf($, a.agentId)
+    const tasksDir = run.host?.tasksDir || undefined
+    const diagnosis = await diagnose($, diagnosisPrompt({ who: w.label, quietMs: now - a.lastAct, now, calls, waiting, tasksDir, conversation }), o)
+    a.tokens += diagnosis.tokens
+    run.tokens += diagnosis.tokens
     $.ui.log(`stallwatch ${w.label}: ${diagnosis.verdict}: ${diagnosis.summary}`, { to: 'debug' })
     a.last = { verdict: diagnosis.verdict, summary: diagnosis.summary, at: clockNow() }
     // the same quiet wait checked again: each time later
@@ -330,6 +393,7 @@ async function tick($: any): Promise<void> {
   const now = clockNow()
   const started: Promise<void>[] = []
   for (const a of agents.values()) {
+    if (a.type === CHECKER_TYPE || (a.agentId && checkers.has(a.agentId))) continue // the watcher's own check
     const o = optsFor(a)
     if (o.enabled === false) continue
     if (isCandidate(a, now, toConfig(o))) started.push(check($, a).catch(() => undefined))
@@ -340,7 +404,7 @@ async function tick($: any): Promise<void> {
 // What the agent's turn left in flight: the Stop hooks list the background
 // work the harness tracks (shells, monitors, subagents, workflows).
 function recordRest(_$: unknown, e: any, next: any) {
-  if (run.off) return next(e)
+  if (run.off || ignored(e.agent_id)) return next(e)
   run.stopSeen = true
   const a = stateOf(e.agent_id, clockNow())
   a.waiting.clear()
@@ -394,7 +458,7 @@ function notes(): string[] {
   if (run.gate === 'missing') out.push('Read-only gate: python3 (3.8+) not found, so no model checks are made.')
   if (!run.stopSeen && run.turnsDone > 0)
     out.push('Resting-agent check: no Stop hook has run yet. With Team/Enterprise login or managed settings, classic hooks of user mods never run, and agents resting on background work are not looked at.')
-  out.push(`Model checks this session: ${run.checks}` + (run.costUsd > 0 ? `, $${run.costUsd.toFixed(2)} as the forks reported it.` : '.'))
+  out.push(`Model checks this session: ${run.checks}` + (run.tokens > 0 ? `, ${tokenText(run.tokens)} on ${run.opts.check_model || 'haiku'} (their cost is in /cost).` : '.'))
   return out
 }
 
@@ -423,7 +487,7 @@ async function handleCommand($: any, e: any, _next: any) {
         watched: o.enabled !== false,
         checks: a.checks,
         maxChecks: cfg.maxChecks,
-        costUsd: a.costUsd,
+        tokens: a.tokens,
         last: a.last ? { verdict: a.last.verdict, summary: a.last.summary, atMs: a.last.at } : undefined,
       }
     })
@@ -494,16 +558,16 @@ async function noticeOnce($: any, key: string, text: string): Promise<void> {
 export const register: Register = (on, options) => {
   const o = options as unknown as Options
   agents.clear()
+  checkers.clear()
+  ended.clear()
+  checkerIds.clear()
+  spawning = 0
   run = freshRun()
   run.opts = o
 
   const enabled = o.enabled !== false
 
   on('session.start', async ($, e, next) => {
-    if (await $.env.get('STALLWATCH_FORK')) {
-      run.off = true
-      return next(e)
-    }
     await $.command.register({ name: 'stallwatch', description: 'Show, turn off or on, and configure the stalled-agent watcher', argumentHint: '[status|on|off|set <option> <value>|help]', immediate: true })
     if (!enabled) {
       run.off = true
@@ -538,14 +602,33 @@ export const register: Register = (on, options) => {
         }
       }
     }
+    try {
+      run.checker = (await $.agent.register(checkerSpec(run.root, String(o.check_model ?? 'haiku')) as any))?.agent ?? ''
+    } catch (err) {
+      run.checker = ''
+      run.offReason = 'The checker agent could not be registered (' + oneLine(String(err), 160) + '): no model checks are made.'
+    }
     $.clock.every(5000, () => void tick($))
+    return next(e)
+  })
+
+  // The checker is this mod's alone: never offered to the model.
+  on('agent.offer', { agent: CHECKER_TYPE }, () => ({ isOffered: false }))
+
+  // Layer 2 of the checker's confinement. Every other call passes untouched.
+  on('tool.call', async ($, e, next) => {
+    if (!e.agentId || !(await isChecker($, e.agentId))) return next(e)
+    const refusal = await gateRefusal($, e)
+    return refusal ? { deny: refusal } : next(e)
+  }).catch(async ($, e, next) => {
+    if (e.agentId && (checkerIds.has(e.agentId) || spawning > 0)) return { deny: 'stallwatch checker: the read-only gate failed' }
     return next(e)
   })
 
   on('command.run', { command: 'stallwatch' }, handleCommand as any)
 
   on('turn.start', (_$, e, next) => {
-    if (run.off) return next(e)
+    if (run.off || ignored(e.agentId)) return next(e)
     const a = stateOf(e.agentId, clockNow())
     a.waiting.clear()
     a.busy = true
@@ -557,6 +640,16 @@ export const register: Register = (on, options) => {
   })
 
   on('turn.complete', (_$, e, next) => {
+    if (e.agentId && (checkers.has(e.agentId) || checkerIds.has(e.agentId) || spawning > 0)) {
+      const end = { answer: String(e.answer ?? ''), usage: e.usage }
+      const done = checkers.get(e.agentId)
+      if (done) done(end)
+      else if (spawning > 0 && !checkerIds.has(e.agentId)) ended.set(e.agentId, end) // read once the spawn resolves, if it is a checker's
+      if (checkerIds.has(e.agentId)) {
+        agents.delete(e.agentId)
+        return next(e)
+      }
+    }
     if (run.off) return next(e)
     const a = stateOf(e.agentId, clockNow())
     a.busy = false
@@ -572,12 +665,12 @@ export const register: Register = (on, options) => {
   on('classic.SubagentStop', recordRest as any).catch((_$, e, next) => next(e))
 
   on('turn.step', async function* (_$, e, next) {
-    if (!run.off) stateOf(e.agentId, clockNow()).lastAct = clockNow()
+    if (!run.off && !ignored(e.agentId)) stateOf(e.agentId, clockNow()).lastAct = clockNow()
     return yield* next(e)
   })
 
   on('session.append', (_$, e, next) => {
-    if (run.off) return next(e)
+    if (run.off || ignored(e.agentId)) return next(e)
     const a = stateOf(e.agentId, clockNow())
     a.lastAct = clockNow()
     const content: any = (e as any).message?.content

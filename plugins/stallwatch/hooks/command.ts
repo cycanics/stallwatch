@@ -100,12 +100,19 @@ export type AgentLine = {
   watched: boolean
   checks: number // model checks of it in this session
   maxChecks: number // its limit, 0 = none
-  costUsd: number
+  tokens: number // what its checks used
   last?: { verdict: string; summary: string; atMs: number }
 }
 
 function showOverride(o: Override | undefined): string {
   return o ? Object.entries(o).map(([k, v]) => `${k}=${String(v)}`).join(', ') : ''
+}
+
+// A token count in a few characters: 950, 12.3k, 1.2M.
+export function tokenText(n: number): string {
+  if (n < 1000) return `${Math.round(n)} tokens`
+  if (n < 1e6) return `${(n / 1000).toFixed(n < 1e4 ? 1 : 0)}k tokens`
+  return `${(n / 1e6).toFixed(1)}M tokens`
 }
 
 export function statusText(enabled: boolean, cfg: Config, ov: Overrides, agents: AgentLine[], now: number, notes: string[] = []): string {
@@ -136,7 +143,7 @@ export function statusText(enabled: boolean, cfg: Config, ov: Overrides, agents:
     const t = a.type ? ` [${a.type}]` : ''
     const w = a.watched ? '' : ' (not watched)'
     const d = a.differs ? ` {${a.differs}}` : ''
-    const n = a.checks > 0 || a.maxChecks > 0 ? `, ${a.checks}${a.maxChecks > 0 ? '/' + a.maxChecks : ''} checks` + (a.costUsd > 0 ? ` ($${a.costUsd.toFixed(2)})` : '') : ''
+    const n = a.checks > 0 || a.maxChecks > 0 ? `, ${a.checks}${a.maxChecks > 0 ? '/' + a.maxChecks : ''} checks` + (a.tokens > 0 ? ` (${tokenText(a.tokens)})` : '') : ''
     const capped = a.maxChecks > 0 && a.checks >= a.maxChecks ? ' (limit reached)' : ''
     lines.push(`- ${a.label}${t}${w}${d}: ${a.state}, quiet ${ageText(a.quietMs)}${n}${capped}${next}${last}`)
   }

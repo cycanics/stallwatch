@@ -6,7 +6,7 @@ const G: Options = {
   enabled: true, quiet_secs: 180, wait_quiet_secs: 600, probe_secs: 10, probe_recheck_secs: 60, busy_check_secs: 1800,
   min_cpu_ticks: 5, min_disk_bytes: 4096, min_net_bytes: 1024, recheck_cap_secs: 300, min_gap_secs: 300,
   backoff_factor: 2, backoff_max_secs: 3600, max_checks_per_agent: 20,
-  fork_timeout_secs: 120, claude_bin: 'claude', on_stalled: '', stop_stalled_subagents: false, model_only_platforms: false,
+  check_timeout_secs: 120, check_model: 'haiku', on_stalled: '', stop_stalled_subagents: false, model_only_platforms: false,
 }
 
 test('an agent with no override has the global settings', async () => {
@@ -41,7 +41,7 @@ test('setting and clearing leave the earlier overrides untouched', async () => {
 })
 
 test('what the store hands back is kept only where it is well-formed', async () => {
-  const ov = readOverrides({ main: { quiet_secs: 'soon', min_cpu_ticks: 7, claude_bin: 'x' }, agents: { a1: { enabled: false, bogus: 1 } }, types: 5 })
+  const ov = readOverrides({ main: { quiet_secs: 'soon', min_cpu_ticks: 7, check_model: 'x' }, agents: { a1: { enabled: false, bogus: 1 } }, types: 5 })
   expect(ov.main).toEqual({ min_cpu_ticks: 7 }) // a string for a number, and a global-only key, are dropped
   expect(ov.agents.a1).toEqual({ enabled: false })
   expect(readOverrides(undefined)).toEqual(emptyOverrides())

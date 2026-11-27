@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-"""PreToolUse gate for stallwatch's diagnosing fork: read-only tools only.
+"""Read-only gate for stallwatch's checker subagent: read-only tools only.
 
-This is the second of two layers. The first is Claude Code's own permission
-system: the fork runs in `dontAsk` mode with only Read, Grep, Glob and Bash
-present and a short allow list, so anything not approved there is denied
-whatever this gate says. This gate never approves anything: it either stays
-silent (exit 0, no output: the permission layer decides) or refuses (exit 2,
-reason on stderr). It is registered with `"onFailure": "block"`, so a gate
-that cannot start (no python3) or crashes blocks the call too.
+It is run twice for each call of the checker, which may only have Read,
+Grep, Glob and Bash in the first place: by the mod's own `tool.call` hook
+(input on stdin, a nonzero exit refuses the call, and a gate that cannot run
+refuses it too), and as the checker's own PreToolUse hook, registered with
+`"onFailure": "block"`. It never approves anything: it either stays silent
+(exit 0, no output) or refuses (exit 2, reason on stderr).
 
 Bash is passed on only when the whole command is made of plain words, single
 quotes and double quotes holding no expansion, joined by `|`, `||`, `&&`,
@@ -26,7 +25,7 @@ import sys
 
 PASS_TOOLS = {"Read", "Grep", "Glob", "StructuredOutput"}
 
-REASON = ("diagnose-only fork: only read-only commands (ps, ls, stat, tail, head, wc, cat, grep, "
+REASON = ("stallwatch checker, diagnose-only: only read-only commands (ps, ls, stat, tail, head, wc, cat, grep, "
           "pgrep, lsof, find with plain predicates) joined by | ; && ||, no $, backslashes, "
           "backticks or redirections, and the Read, Grep and Glob tools")
 
@@ -196,7 +195,7 @@ def main():
     except Exception:
         ok = False
     if ok:
-        return 0  # silent: Claude Code's permission rules decide
+        return 0  # silent: the call goes on to the next check
     sys.stderr.write(REASON + "\n")
     return 2  # blocks the call whatever any allow rule says
 

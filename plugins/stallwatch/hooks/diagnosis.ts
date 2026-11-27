@@ -1,4 +1,4 @@
-// Reading the diagnosing fork's answer.
+// Reading the checking subagent's answer.
 
 import { clamp, oneLine } from './util'
 
@@ -12,33 +12,21 @@ export type Diagnosis = {
   nextCheckSecs: number
 }
 
-// What the fork cost, as `claude -p --output-format json` reports it in its
-// result (`total_cost_usd`); 0 when it does not say.
-export function forkCostUsd(stdout: string): number {
-  try {
-    const j = JSON.parse(stdout)
-    const results = Array.isArray(j) ? j.filter((x: any) => x && x.type === 'result') : [j]
-    const c = Number(results[results.length - 1]?.total_cost_usd)
-    return Number.isFinite(c) && c > 0 ? c : 0
-  } catch {
-    return 0
-  }
+// What one check used, in tokens, from its subagent's `turn.complete` usage:
+// every input token (fresh, cache write, cache read) and the output. The
+// session's /cost has the dollars: the check's requests count there.
+export function tokensOf(usage: any): number {
+  if (!usage || typeof usage !== 'object') return 0
+  const n = (k: string) => (typeof usage[k] === 'number' && isFinite(usage[k]) && usage[k] > 0 ? usage[k] : 0)
+  return n('input_tokens') + n('cache_creation_input_tokens') + n('cache_read_input_tokens') + n('output_tokens')
 }
 
-// `claude -p --output-format json` prints an array of messages (older
-// versions one object); the answer is the text of the last result. Anything
-// that is not a verdict reads as "unknown", which is never acted on.
-export function parseDiagnosis(stdout: string, capSecs: number): Diagnosis {
-  const bad: Diagnosis = { verdict: 'unknown', summary: oneLine(stdout, 200) || 'no answer', nextCheckSecs: capSecs }
-  let text = ''
-  try {
-    const j = JSON.parse(stdout)
-    const results = Array.isArray(j) ? j.filter((x: any) => x && x.type === 'result') : [j]
-    const last = results[results.length - 1]
-    text = typeof last?.result === 'string' ? last.result : ''
-  } catch {
-    text = stdout
-  }
+// The checking subagent's final answer. The verdict is the last JSON object
+// in it that names one; anything that is not a verdict reads as "unknown",
+// which is never acted on.
+export function parseDiagnosis(answer: string, capSecs: number): Diagnosis {
+  const text = String(answer ?? '')
+  const bad: Diagnosis = { verdict: 'unknown', summary: oneLine(text, 200) || 'no answer', nextCheckSecs: capSecs }
   const objects = text.match(/\{[^{}]*\}/g) ?? []
   for (let n = objects.length - 1; n >= 0; n--) {
     const raw = objects[n]
