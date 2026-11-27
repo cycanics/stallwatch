@@ -1,0 +1,20 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "stallwatch",
+  "description": "Notices when a Claude agent is waiting on a process that has gone idle (a hung command, a silent monitor or script, a stuck subagent), has the session diagnose it read-only in a throwaway fork, and tells the agent",
+  "owner": {
+    "name": "cycanics",
+    "url": "https://github.com/cycanics"
+  },
+  "plugins": [
+    {
+      "name": "stallwatch",
+      "description": "Notices when a Claude agent waits on a process that has gone idle, diagnoses it read-only in a throwaway fork, and tells the agent",
+      "author": {
+        "name": "cycanics"
+      },
+      "category": "productivity",
+      "source": "./plugins/stallwatch"
+    }
+  ]
+}

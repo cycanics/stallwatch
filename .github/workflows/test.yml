@@ -1,0 +1,55 @@
+name: test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      # nothing here logs in or calls a model; keep the CLI quiet on the network too
+      DISABLE_TELEMETRY: '1'
+      DISABLE_ERROR_REPORTING: '1'
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install Claude Code (for claude plugin test)
+        run: |
+          curl -fsSL https://claude.ai/install.sh | bash
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Versions
+        run: |
+          claude --version
+          node --version
+          python3 --version
+          bash --version | head -1
+
+      - name: Validate the plugin
+        run: claude plugin validate plugins/stallwatch
+
+      - name: TypeScript tests (check-and-tell flow with a mocked fork, parsers, settings)
+        run: claude plugin test plugins/stallwatch
+
+      - name: Gate tests
+        run: python3 -m unittest discover -s plugins/stallwatch/tests -v
+
+      - name: Probe tests (real processes on this host)
+        env:
+          PROBE_DEBUG: '1'
+        run: node --experimental-strip-types --no-warnings --import ./tests/host/ts-resolve.mjs --test tests/host/probe.test.mts
