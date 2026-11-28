@@ -1,5 +1,5 @@
 import { expect, test } from 'claude-code/testing'
-import { classify, isToolShell, needsFork, parseCounters, parseLsof, parseNettop, parsePipes, parsePs, parseRusage, parseSockets, receivedSince, workProcs } from '../hooks/activity'
+import { classify, isToolShell, needsFork, parseCounters, parseFdLinks, parseLsof, parseLsofNames, parseNettop, parsePipes, parsePs, parseRusage, parseSockets, procKey, receivedSince, shellCommand, shellSelected, taskIdOf, workProcs } from '../hooks/activity'
 import type { Counters, FileState, Snap } from '../hooks/activity'
 
 const t = { minCpuTicks: 5, minDiskBytes: 4096, minNetBytes: 1024 }
@@ -20,10 +20,55 @@ test('the work set is the tool shells beneath the session and what runs under th
   expect(workProcs(procs, 100).map(p => p.pid).sort()).toEqual([200, 201, 202])
 })
 
-test('with a command to match, only the shell running it is looked at', async () => {
+test('with a selection, only the shells of that agent are looked at, and none when none is its', async () => {
   const procs = parsePs('100 1 claude\n200 100 /bin/bash -c eval python3 a.py\n201 200 python3 a.py\n210 100 /bin/bash -c eval python3 b.py\n211 210 python3 b.py\n')
-  expect(workProcs(procs, 100, ['python3 b.py']).map(p => p.pid).sort()).toEqual([210, 211])
-  expect(workProcs(procs, 100, ['no such command']).length).toBe(4) // no match: all of them
+  expect(workProcs(procs, 100, { taskIds: [], commands: ['python3 b.py'] }).map(p => p.pid).sort()).toEqual([210, 211])
+  expect(workProcs(procs, 100, { taskIds: [], commands: ['no such command'] }).length).toBe(0) // another agent's busy shell never stands in
+  expect(workProcs(procs, 100, { taskIds: ['bx1'], commands: [] }, new Map([[200, 'bx1']])).map(p => p.pid).sort()).toEqual([200, 201])
+  expect(workProcs(procs, 100).length).toBe(4) // no selection: every tool shell
+})
+
+// What Claude Code runs for a Bash call, as `ps -ww` shows it (review finding P2).
+const WRAPPED = (inner: string) =>
+  `/bin/bash -c source /home/u/.claude/shell-snapshots/snapshot-bash-1-x.sh 2>/dev/null || true && \\builtin shopt -u extglob 2>/dev/null || true && eval ${inner} < /dev/null && pwd -P >| /tmp/claude-7a06-cwd`
+
+test("a tool shell's command is read back from Claude Code's eval wrapper: unescaped and normalised", async () => {
+  expect(shellCommand(WRAPPED(`'sleep 9'`))).toBe('sleep 9')
+  // each ' of the command is written '"'"' inside the single quotes
+  const cmd = `python3 -c 'print(1)'  &&  grep -E "a|b" x`
+  const quoted = "'" + cmd.replace(/'/g, `'"'"'`) + "'"
+  expect(shellCommand(WRAPPED(quoted))).toBe(`python3 -c 'print(1)' && grep -E "a|b" x`)
+  // newlines and runs of spaces collapse on both sides
+  const multi = 'for i in 1 2; do\n  echo $i\ndone'
+  expect(shellCommand(WRAPPED("'" + multi + "'"))).toBe('for i in 1 2; do echo $i done')
+  expect(shellCommand('/bin/bash -c eval cat < /tmp/fifo')).toBe('cat < /tmp/fifo')
+  expect(shellCommand('/bin/zsh -c ls -la')).toBe('ls -la')
+  const shell = { pid: 7, ppid: 1, start: '', args: WRAPPED(quoted) }
+  expect(shellSelected(shell, '', { taskIds: [], commands: [cmd] })).toBe(true)
+  expect(shellSelected(shell, '', { taskIds: [], commands: ['python3'] })).toBe(false) // a short text is not a match
+  expect(shellSelected(shell, 'b1', { taskIds: ['b1'], commands: [] })).toBe(true)
+  expect(shellSelected(shell, 'b2', { taskIds: ['b1'], commands: [] })).toBe(false)
+})
+
+test('a shell is tied to its task by where its stdout goes', async () => {
+  expect(taskIdOf('/tmp/claude-1000/-home-u/sess/tasks/brnh22m8j.output')).toBe('brnh22m8j')
+  expect(taskIdOf('/dev/pts/3')).toBe('')
+  expect([...parseFdLinks('/proc/12/fd/1\t/tmp/x/tasks/b1.output\n/proc/13/fd/1\tpipe:[55]\n').entries()]).toEqual([[12, '/tmp/x/tasks/b1.output'], [13, 'pipe:[55]']])
+  expect([...parseLsofNames('p12\nf1\nn/private/tmp/x/tasks/b1.output\np13\nf1\nn->0xabc\n').entries()]).toEqual([[12, '/private/tmp/x/tasks/b1.output'], [13, '->0xabc']])
+})
+
+test('ps with start times: a pid reused between two readings is another process (review finding P3)', async () => {
+  const [p] = parsePs('  201   200 Sat Nov 28 15:49:01 2026 sleep 9\n')
+  expect(p).toEqual({ pid: 201, ppid: 200, start: 'Sat Nov 28 15:49:01 2026', args: 'sleep 9' })
+  const [q] = parsePs('  201   200 Sat Nov  8 05:09:01 2026 /bin/bash -c eval x\n')
+  expect(q?.start).toBe('Sat Nov 8 05:09:01 2026')
+  expect(q?.args).toBe('/bin/bash -c eval x')
+  const before = new Map([[procKey({ pid: 5, start: 'A' }), { ...c(5, 5, 5), pid: 5 }]])
+  const after = new Map([[procKey({ pid: 5, start: 'B' }), { ...c(5, 5, 5), pid: 5 }]])
+  const a = classify({ procs: before, files: new Map() }, { procs: after, files: new Map() }, t)
+  expect(a.state).toBe('active') // one ended, one started: not the same idle process
+  expect(a.reasons).toEqual(['proc'])
+  expect(a.moved).toEqual([5, 5])
 })
 
 test('cpu ticks include the children a shell has waited for, io bytes are read', async () => {

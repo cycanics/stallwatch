@@ -6,4 +6,4 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 claude plugin test plugins/stallwatch
 python3 -m unittest discover -s plugins/stallwatch/tests -v
-node --experimental-strip-types --no-warnings --import ./tests/host/ts-resolve.mjs --test tests/host/probe.test.mts
+node --experimental-strip-types --no-warnings --import ./tests/host/ts-resolve.mjs --test tests/host/probe.test.mts tests/host/gate-layer.test.mts

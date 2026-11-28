@@ -42,9 +42,9 @@ const $ = {
       }),
   },
   process: {
-    run: (argv: string[], init: { timeoutMs?: number } = {}) =>
+    run: (argv: string[], init: { timeoutMs?: number; env?: Record<string, string> } = {}) =>
       new Promise((resolve, reject) => {
-        execFile(argv[0] as string, argv.slice(1), { timeout: init.timeoutMs ?? 30000, maxBuffer: 1 << 26 }, (err: any, stdout, stderr) => {
+        execFile(argv[0] as string, argv.slice(1), { timeout: init.timeoutMs ?? 30000, maxBuffer: 1 << 26, env: { ...process.env, ...init.env } }, (err: any, stdout, stderr) => {
           if (err && typeof err.code === 'string') return reject(err) // could not start
           resolve({ exitCode: err ? (typeof err.code === 'number' ? err.code : 1) : 0, stdout, stderr })
         })
@@ -74,12 +74,16 @@ function kill(child: ChildProcess) {
   }
 }
 
+// The probe of one agent: the shell whose stdout is its task's output file
+// (tasks/<name>.output), found by that file alone.
+const mine = (name: string) => ({ taskIds: [name], commands: [] })
+
 async function verdict(name: string, script: string) {
   const child = await toolShell(name, script)
   try {
-    const before = await takeSnap($, host, [])
+    const before = await takeSnap($, host, mine(name))
     assert.ok(before.procs.size > 0, `no process of ${name} was read: ${JSON.stringify([...before.procs.keys()])}`)
-    const a = await probe($, host, [], WINDOW_MS, T)
+    const a = await probe($, host, mine(name), WINDOW_MS, T)
     if (process.env.PROBE_DEBUG) console.error(`probe ${name}: ${show(a)}`)
     return a
   } finally {
@@ -93,8 +97,30 @@ function show(a: any) {
 }
 
 test(`[${KIND}] nothing beneath the session: none`, async () => {
-  const a = await probe($, host, [], 500, T)
+  const a = await probe($, host, undefined, 500, T)
   assert.equal(a.state, 'none', show(a))
+})
+
+test(`[${KIND}] two agents' shells: each is probed alone, tied to it by its output file (review findings P1, P2)`, async () => {
+  const busy = await toolShell('other-busy', 'while :; do echo x; done')
+  const idle = await toolShell('mine-idle', 'sleep 600')
+  try {
+    const snap = await takeSnap($, host, mine('mine-idle'))
+    const pids = [...snap.procs.values()].map(c => c.pid)
+    assert.ok(pids.includes(idle.pid as number), `the idle shell ${idle.pid} was not read: ${JSON.stringify(pids)}`)
+    assert.ok(!pids.includes(busy.pid as number), 'the other shell was read')
+    assert.deepEqual([...snap.files.keys()], ['mine-idle.output'])
+    const a = await probe($, host, mine('mine-idle'), WINDOW_MS, T)
+    assert.equal(a.state, 'idle', show(a)) // the other one's CPU and output do not count
+    const none = await takeSnap($, host, { taskIds: ['nobody'], commands: [] })
+    assert.equal(none.procs.size, 0)
+    const all = await takeSnap($, host, undefined)
+    assert.ok(all.procs.size >= 2)
+  } finally {
+    kill(busy)
+    kill(idle)
+    await sleep(200)
+  }
 })
 
 test(`[${KIND}] a sleeping process: idle`, async () => {

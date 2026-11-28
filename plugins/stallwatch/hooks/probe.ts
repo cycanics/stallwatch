@@ -5,10 +5,12 @@
 // macOS: `ps`, proc_pid_rusage through a small Python helper for CPU and
 // disk bytes, `nettop` for TCP bytes received per socket, `lsof` for pipes.
 // macOS keeps no read(2)/write(2) byte counts; see classify().
-// Both: the output files the harness keeps for the session's tool calls.
+// Both: the output files the harness keeps for the session's tool calls,
+// and where each tool shell's stdout points (`find -printf %l` on
+// /proc/<pid>/fd/1, `lsof -d 1`): its task's output file.
 
-import { classify, parseCounters, parseLsof, parseNettop, parsePipes, parsePs, parseRusage, parseSockets, workProcs } from './activity'
-import type { Activity, Counters, FileState, Snap, Thresholds } from './activity'
+import { classify, parseCounters, parseFdLinks, parseLsof, parseLsofNames, parseNettop, parsePipes, parsePs, parseRusage, parseSockets, procKey, taskIdOf, toolShells, workProcs } from './activity'
+import type { Activity, Counters, FileState, Proc, Selection, Snap, Thresholds } from './activity'
 
 export type HostKind = 'linux' | 'darwin'
 
@@ -30,9 +32,9 @@ async function readText($: any, path: string): Promise<string> {
   }
 }
 
-async function run($: any, argv: string[], timeoutMs = 5000): Promise<string> {
+async function run($: any, argv: string[], timeoutMs = 5000, env?: Record<string, string>): Promise<string> {
   try {
-    const r = await $.process.run(argv, { timeoutMs })
+    const r = await $.process.run(argv, env ? { timeoutMs, env } : { timeoutMs })
     return String(r?.stdout ?? '')
   } catch {
     return ''
@@ -65,12 +67,11 @@ export async function findTasksDir($: any, sessionId: string): Promise<string> {
       return false
     }
   }
+  // beside the scratchpad, made by the harness with the first task: taken
+  // even before it exists, so a probe at the start of a session sees it
   try {
     const pad = String((await $.session.info())?.scratchpadDir ?? '')
-    if (pad) {
-      const dir = pad.replace(/\/+$/, '').replace(/\/[^/]+$/, '') + '/tasks'
-      if (await exists(dir)) return dir
-    }
+    if (pad) return pad.replace(/\/+$/, '').replace(/\/[^/]+$/, '') + '/tasks'
   } catch {
     /* no session info */
   }
@@ -101,7 +102,7 @@ async function linuxCounters($: any, pids: number[]): Promise<Map<number, Counte
   const procs = new Map<number, Counters>()
   for (const pid of pids) {
     const c = parseCounters(await readText($, `/proc/${pid}/stat`), await readText($, `/proc/${pid}/io`))
-    if (c) procs.set(pid, c)
+    if (c) procs.set(pid, { ...c, pid })
   }
   if (procs.size === 0) return procs
   // network: recv() does not count in rchar, the sockets' own counters do
@@ -124,7 +125,7 @@ async function darwinCounters($: any, host: ProbeHost, pids: number[]): Promise<
   const usage = parseRusage(await run($, [host.python, host.helper, ...pids.map(String)]))
   for (const pid of pids) {
     const u = usage.get(pid)
-    if (u) procs.set(pid, { cpu: u.cpu, rchar: 0, wchar: 0, disk: u.disk, net: new Map(), inPipe: '', outPipe: '' })
+    if (u) procs.set(pid, { pid, cpu: u.cpu, rchar: 0, wchar: 0, disk: u.disk, net: new Map(), inPipe: '', outPipe: '' })
   }
   if (procs.size === 0) return procs
   const net = parseNettop(await run($, ['nettop', '-L', '1', '-n', '-x', '-m', 'tcp', '-J', 'bytes_in'], 10000))
@@ -138,28 +139,61 @@ async function darwinCounters($: any, host: ProbeHost, pids: number[]): Promise<
   return procs
 }
 
-export async function takeSnap($: any, host: ProbeHost, match: string[]): Promise<Snap> {
-  let procs = new Map<number, Counters>()
-  const ps = await run($, ['ps', '-eo', 'pid=,ppid=,args='])
+// Where each tool shell's stdout goes: its task's output file, whose id
+// ties the shell to the call that started it.
+async function shellTasks($: any, host: ProbeHost, shells: Proc[]): Promise<Map<number, string>> {
+  const out = new Map<number, string>()
+  if (shells.length === 0) return out
+  const paths =
+    host.kind === 'linux'
+      ? parseFdLinks(await run($, ['find', ...shells.map(p => `/proc/${p.pid}/fd/1`), '-maxdepth', '0', '-printf', '%p\t%l\n']))
+      : parseLsofNames(await run($, ['lsof', '-nP', '-a', '-p', shells.map(p => p.pid).join(','), '-d', '1', '-F', 'pn']))
+  for (const [pid, path] of paths) {
+    const id = taskIdOf(path)
+    if (id) out.set(pid, id)
+  }
+  return out
+}
+
+// One reading. With a selection, only the agent's own: the tool shells it
+// started (by task id or command) and everything beneath them, and the
+// output files of its tasks and of those shells. Without one, every tool
+// shell and output file of the session.
+export async function takeSnap($: any, host: ProbeHost, sel?: Selection): Promise<Snap> {
+  const procs = new Map<string, Counters>()
+  const taskIds = new Set(sel?.taskIds ?? [])
+  const ps = await run($, ['ps', '-ww', '-eo', 'pid=,ppid=,lstart=,args='], 5000, { LC_ALL: 'C' })
   if (ps) {
-    const pids = workProcs(parsePs(ps), host.root, match).map(p => p.pid)
-    procs = host.kind === 'linux' ? await linuxCounters($, pids) : await darwinCounters($, host, pids)
+    const all = parsePs(ps)
+    const taskOf = await shellTasks($, host, toolShells(all, host.root))
+    const work = workProcs(all, host.root, sel, taskOf)
+    for (const p of work) if (taskOf.has(p.pid)) taskIds.add(taskOf.get(p.pid) as string)
+    const pids = work.map(p => p.pid)
+    const counters = host.kind === 'linux' ? await linuxCounters($, pids) : await darwinCounters($, host, pids)
+    for (const p of work) {
+      const c = counters.get(p.pid)
+      if (c) procs.set(procKey(p), c)
+    }
   }
   const files = new Map<string, FileState>()
   if (host.tasksDir) {
     try {
-      for (const e of await $.fs.list(host.tasksDir)) if (e.kind === 'file') files.set(e.name, { size: e.size, mtimeMs: e.mtimeMs })
+      for (const e of await $.fs.list(host.tasksDir)) {
+        if (e.kind !== 'file') continue
+        if (sel && !taskIds.has(String(e.name).replace(/\.output$/, ''))) continue
+        files.set(e.name, { size: e.size, mtimeMs: e.mtimeMs })
+      }
     } catch {
-      /* the directory is gone */
+      /* the directory is gone, or not made yet */
     }
   }
   return { procs, files, rw: host.kind === 'linux' }
 }
 
 // Two readings `windowMs` apart.
-export async function probe($: any, host: ProbeHost, match: string[], windowMs: number, t: Thresholds): Promise<Activity> {
-  const before = await takeSnap($, host, match)
+export async function probe($: any, host: ProbeHost, sel: Selection | undefined, windowMs: number, t: Thresholds): Promise<Activity> {
+  const before = await takeSnap($, host, sel)
   await $.clock.sleep(windowMs)
-  const after = await takeSnap($, host, match)
+  const after = await takeSnap($, host, sel)
   return classify(before, after, t)
 }

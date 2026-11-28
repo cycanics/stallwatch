@@ -2,9 +2,18 @@
 // /proc, and whether that is enough to leave the checker alone.
 // Pure: reading /proc and running commands is probe.ts.
 
-export type Proc = { pid: number; ppid: number; args: string }
+// A process: its pid, its parent, when it started (as `ps -o lstart` says
+// it; '' when not known) and its command line.
+export type Proc = { pid: number; ppid: number; args: string; start: string }
+
+// A process is known by its pid and start time together: a pid reused
+// between two readings is another process.
+export function procKey(p: { pid: number; start: string }): string {
+  return `${p.pid}@${p.start}`
+}
 
 export type Counters = {
+  pid?: number // set by the probe; tests that key by pid leave it out
   cpu: number // clock ticks, own and waited-for children
   rchar: number // bytes through read(2) and friends
   wchar: number
@@ -19,7 +28,7 @@ export type FileState = { size: number; mtimeMs: number }
 // One reading: the processes of the session's tool calls, and the output
 // files of its background tasks.
 export type Snap = {
-  procs: Map<number, Counters>
+  procs: Map<string | number, Counters> // by procKey (or by pid)
   files: Map<string, FileState>
   rw?: boolean // false: the host keeps no read(2)/write(2) byte counts (macOS); rchar and wchar are 0
 }
@@ -36,14 +45,97 @@ export type Activity = {
   reasons: Reason[] // what moved, each once
 }
 
-// `ps -eo pid=,ppid=,args=`: one process a line.
+// `ps -ww -eo pid=,ppid=,lstart=,args=`: one process a line, its start as
+// five words (`Sat Nov 28 15:49:01 2026`). A line without them (an older
+// call, another ps) is read as `pid ppid args`, its start unknown.
 export function parsePs(text: string): Proc[] {
   const out: Proc[] = []
   for (const line of text.split('\n')) {
+    const w = /^\s*(\d+)\s+(\d+)\s+(\S+\s+\S+\s+\d+\s+\d\d:\d\d:\d\d\s+\d{4})\s+(.*)$/.exec(line)
+    if (w) {
+      out.push({ pid: Number(w[1]), ppid: Number(w[2]), start: (w[3] as string).replace(/\s+/g, ' '), args: w[4] ?? '' })
+      continue
+    }
     const m = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line)
-    if (m) out.push({ pid: Number(m[1]), ppid: Number(m[2]), args: m[3] ?? '' })
+    if (m) out.push({ pid: Number(m[1]), ppid: Number(m[2]), start: '', args: m[3] ?? '' })
   }
   return out
+}
+
+// A command as it is compared: whitespace runs collapsed, ends trimmed.
+export function normCommand(s: string): string {
+  return String(s ?? '').replace(/\s+/g, ' ').trim()
+}
+
+// One shell word from `i` on, its quotes removed: what bash would pass on.
+function shellWord(s: string, i: number): string {
+  let out = ''
+  while (i < s.length && !/\s/.test(s[i] as string)) {
+    const ch = s[i] as string
+    if (ch === "'") {
+      const end = s.indexOf("'", i + 1)
+      if (end < 0) return out + s.slice(i + 1)
+      out += s.slice(i + 1, end)
+      i = end + 1
+    } else if (ch === '"') {
+      i++
+      while (i < s.length && s[i] !== '"') {
+        if (s[i] === '\\' && i + 1 < s.length && '"\\$`'.includes(s[i + 1] as string)) i++
+        out += s[i]
+        i++
+      }
+      i++
+    } else if (ch === '\\') {
+      out += s[i + 1] ?? ''
+      i += 2
+    } else {
+      out += ch
+      i++
+    }
+  }
+  return out
+}
+
+// The command a tool shell runs. Claude Code's shells read `<shell> -c
+// source <snapshot> ... && eval '<command>' < /dev/null && pwd -P >| <file>`,
+// the command single-quoted with each ' written '"'"'. That word, unquoted
+// and normalised; for a shell of another form, its arguments after -c.
+export function shellCommand(args: string): string {
+  const at = args.search(/(^|[\s;&|])eval\s/)
+  if (at >= 0) {
+    const from = args.indexOf('eval', at) + 4
+    const i = from + (/^\s+/.exec(args.slice(from))?.[0].length ?? 0)
+    const q = args[i]
+    return normCommand(q === "'" || q === '"' ? shellWord(args, i) : args.slice(i))
+  }
+  const c = /\s-\w*c\s+(.*)$/.exec(args)
+  return normCommand(c ? (c[1] as string) : args)
+}
+
+// The background task a tool shell writes for: Claude Code points its
+// stdout at `<tasks dir>/<id>.output`. '' when it does not.
+export function taskIdOf(stdoutPath: string): string {
+  return /\/tasks\/([A-Za-z0-9_-]+)\.output$/.exec(String(stdoutPath ?? '').trim())?.[1] ?? ''
+}
+
+// What an agent's processes are known by: the ids of the background tasks
+// it started (their shells write `<id>.output`) and the commands of its
+// running calls and shell tasks.
+export type Selection = { taskIds: string[]; commands: string[] }
+
+// Whether a tool shell is one of the selection's: it writes the output file
+// of one of its tasks, or it runs one of its commands (the same command, or
+// one that starts with or ends with a long enough one: a wrapper may add to
+// it).
+export function shellSelected(shell: Proc, taskId: string, sel: Selection): boolean {
+  if (taskId && sel.taskIds.includes(taskId)) return true
+  const c = shellCommand(shell.args)
+  if (!c) return false
+  return sel.commands.some(m => {
+    const n = normCommand(m)
+    if (!n) return false
+    return c === n || (n.length >= 12 && (c.startsWith(n) || c.endsWith(n)))
+  })
 }
 
 // A tool call's shell: `<shell> -c ...`, how a session runs each Bash call,
@@ -52,15 +144,21 @@ export function isToolShell(args: string): boolean {
   return /^(\S*\/)?(bash|sh|zsh|dash|ash)\s+-\w*c\s/.test(args)
 }
 
+// The tool shells of the session whose pid is root: its direct children
+// that are shells.
+export function toolShells(procs: Proc[], root: number): Proc[] {
+  return procs.filter(p => p.ppid === root && isToolShell(p.args))
+}
+
 // The work processes of the session whose pid is root: the tool shells that
 // are its direct children, and everything beneath them. Its other children
 // (MCP servers, helpers) make progress of their own and would hide a hung
-// command. With `match`, only the shells whose command line holds one of
-// those texts (the commands of the agent being looked at), when any does.
-export function workProcs(procs: Proc[], root: number, match: string[] = []): Proc[] {
-  let shells = procs.filter(p => p.ppid === root && isToolShell(p.args))
-  const narrowed = shells.filter(s => match.some(m => m.length > 0 && s.args.includes(m)))
-  if (narrowed.length > 0) shells = narrowed
+// command. With a selection, only the shells of the agent being looked at
+// (shellSelected; `taskOf` gives each shell's task id by pid), and none when
+// none is: another agent's busy process never stands in for this one's.
+export function workProcs(procs: Proc[], root: number, sel?: Selection, taskOf: Map<number, string> = new Map()): Proc[] {
+  let shells = toolShells(procs, root)
+  if (sel) shells = shells.filter(s => shellSelected(s, taskOf.get(s.pid) ?? '', sel))
   const children = new Map<number, Proc[]>()
   for (const p of procs) {
     const list = children.get(p.ppid)
@@ -188,23 +286,26 @@ export function classify(prev: Snap, cur: Snap, t: Thresholds): Activity {
   }
   a.state = 'idle'
   const rw = cur.rw !== false && prev.rw !== false
-  for (const pid of prev.procs.keys()) {
-    if (!cur.procs.has(pid)) {
-      a.moved.push(pid)
+  const pidOf = (key: string | number, c: Counters) => c.pid ?? (typeof key === 'number' ? key : Number(String(key).split('@')[0]))
+  for (const [key, c] of prev.procs) {
+    if (!cur.procs.has(key)) {
+      a.moved.push(pidOf(key, c))
       why('proc')
     }
   }
   const feeds = new Map<string, number>() // pipe -> lowest pid writing into it
   const read = new Set<string>() // pipes some process of the set reads
-  for (const [pid, c] of cur.procs) {
+  for (const [key, c] of cur.procs) {
+    const pid = pidOf(key, c)
     if (c.inPipe !== '') read.add(c.inPipe)
     if (c.outPipe === '') continue
     const w = feeds.get(c.outPipe)
     if (w === undefined || pid < w) feeds.set(c.outPipe, pid)
   }
   const busy = new Set<number>()
-  for (const [pid, c] of cur.procs) {
-    const p = prev.procs.get(pid)
+  for (const [key, c] of cur.procs) {
+    const pid = pidOf(key, c)
+    const p = prev.procs.get(key)
     if (!p) {
       a.moved.push(pid)
       why('proc')
@@ -221,8 +322,9 @@ export function classify(prev: Snap, cur: Snap, t: Thresholds): Activity {
       moved.forEach(why)
     }
   }
-  for (const [pid, c] of cur.procs) {
-    const p = prev.procs.get(pid)
+  for (const [key, c] of cur.procs) {
+    const pid = pidOf(key, c)
+    const p = prev.procs.get(key)
     const writer = c.inPipe !== '' ? feeds.get(c.inPipe) : undefined
     if (!p || writer === undefined || writer === pid) continue
     const swallowed = rw
@@ -318,6 +420,29 @@ export function parseLsof(text: string): Map<number, { inPipe: string; outPipe: 
     else if (file && tag === 'n') file.name = v
   }
   flush()
+  return out
+}
+
+// macOS: `lsof -nP -a -p <pids> -d 1 -F pn`: per pid, the name of its
+// stdout (a tool shell's is its task's output file).
+export function parseLsofNames(text: string): Map<number, string> {
+  const out = new Map<number, string>()
+  let pid = 0
+  for (const line of text.split('\n')) {
+    if (line.startsWith('p')) pid = Number(line.slice(1)) || 0
+    else if (line.startsWith('n') && pid > 0 && !out.has(pid)) out.set(pid, line.slice(1))
+  }
+  return out
+}
+
+// Linux: `find <paths> -maxdepth 0 -printf '%p\t%l\n'`: each /proc/<pid>/fd/1
+// and where it points.
+export function parseFdLinks(text: string): Map<number, string> {
+  const out = new Map<number, string>()
+  for (const line of text.split('\n')) {
+    const m = /^\/proc\/(\d+)\/fd\/\d+\t(.*)$/.exec(line)
+    if (m) out.set(Number(m[1]), m[2] as string)
+  }
   return out
 }
 

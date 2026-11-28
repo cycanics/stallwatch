@@ -10,7 +10,7 @@ const G: Options = {
   check_timeout_secs: 120, check_model: 'haiku', on_stalled: '', stop_stalled_subagents: false, model_only_platforms: false,
 }
 const global = { kind: 'global' } as const
-const local = { kind: 'main' } as const
+const local = { kind: 'session' } as const
 
 test('no words is the status; on, off and set take a scope, and without one are local to this conversation', async () => {
   expect(parseCommand('')).toEqual({ kind: 'status' })
@@ -29,6 +29,12 @@ test('set parses the value by the option, in range', async () => {
   expect(parseCommand('set probe_secs 0').kind).toBe('set') // 0 is allowed: no probe
   expect(parseCommand('set stop_stalled_subagents on')).toEqual({ kind: 'set', scope: local, key: 'stop_stalled_subagents', value: true })
   expect(parseCommand('set on_stalled /usr/local/bin/handle stall --global')).toEqual({ kind: 'set', scope: global, key: 'on_stalled', value: '/usr/local/bin/handle stall' })
+})
+
+test('on_stalled must be an absolute path (S5)', async () => {
+  expect(parseCommand('set on_stalled handler.sh --global')).toEqual({ kind: 'error', message: 'on_stalled is an absolute path (or empty for none)' })
+  expect(parseCommand('set on_stalled ./h --global').kind).toBe('error')
+  expect(parseCommand('set on_stalled --global')).toEqual({ kind: 'set', scope: { kind: 'global' }, key: 'on_stalled', value: '' })
 })
 
 test('what cannot be set is refused with the reason', async () => {
@@ -57,7 +63,8 @@ test('the help lists every option and the scopes', async () => {
 })
 
 test('scopes are named in the answers', async () => {
-  expect(scopeName({ kind: 'main' })).toBe('for this conversation')
+  expect(scopeName({ kind: 'session' })).toBe('for this conversation (every agent of it)')
+  expect(scopeName({ kind: 'main' })).toBe('for the main agent of this conversation')
   expect(scopeName({ kind: 'agent', id: 'a1' })).toBe('for agent a1')
   expect(scopeName({ kind: 'type', name: 'Explore' })).toBe('for agents of type Explore')
 })

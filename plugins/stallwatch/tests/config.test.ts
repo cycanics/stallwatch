@@ -24,6 +24,21 @@ test('settings layer: global, then the type, then main, then the agent itself', 
   expect(effectiveOptions(G, ov, { agentId: 'a1' }).min_cpu_ticks).toBe(5) // main's override is main's only
 })
 
+test("the conversation's own layer covers every agent of it, below types, main and the agent", async () => {
+  let ov = setOverride(emptyOverrides(), { kind: 'session' }, 'enabled', false)
+  expect(effectiveOptions(G, ov, {}).enabled).toBe(false)
+  expect(effectiveOptions(G, ov, { agentId: 'a1', type: 'Explore' }).enabled).toBe(false)
+  ov = setOverride(ov, { kind: 'agent', id: 'a1' }, 'enabled', true)
+  expect(effectiveOptions(G, ov, { agentId: 'a1' }).enabled).toBe(true)
+  ov = setOverride(ov, { kind: 'type', name: 'Explore' }, 'quiet_secs', 30)
+  ov = setOverride(ov, { kind: 'session' }, 'quiet_secs', 60)
+  expect(effectiveOptions(G, ov, { agentId: 'a2', type: 'Explore' }).quiet_secs).toBe(30)
+  expect(effectiveOptions(G, ov, { agentId: 'a2' }).quiet_secs).toBe(60)
+  expect(readOverrides(JSON.parse(JSON.stringify(ov))).session).toEqual({ enabled: false, quiet_secs: 60 })
+  const cleared = clearOverride(ov, { kind: 'session' })
+  expect(cleared).toEqual({ agents: {}, types: {} }) // the conversation's reset forgets all of it
+})
+
 test('one agent can be switched off and the rest stay watched', async () => {
   const ov = setOverride(emptyOverrides(), { kind: 'agent', id: 'a1' }, 'enabled', false)
   expect(effectiveOptions(G, ov, { agentId: 'a1' }).enabled).toBe(false)
@@ -53,5 +68,6 @@ test('options become timings and thresholds in range, whatever was stored', asyn
   expect(c.quietMs).toBe(10000) // raised to the least
   expect(c.minGapMs).toBe(86400000) // cut to the most
   expect(c.probeMs).toBe(0) // 0 is "no probe", not a window of the least
+  expect(toConfig({ ...G, min_gap_secs: 0 }).minGapMs).toBe(0) // 0 is no gap, not the default
   expect(toConfig(G).minNetBytes).toBe(1024)
 })

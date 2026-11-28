@@ -49,7 +49,7 @@ jobs:
       - name: Gate tests
         run: python3 -m unittest discover -s plugins/stallwatch/tests -v
 
-      - name: Probe tests (real processes on this host)
+      - name: Host tests (the probe on real processes; both gate layers against the real script)
         env:
           PROBE_DEBUG: '1'
-        run: node --experimental-strip-types --no-warnings --import ./tests/host/ts-resolve.mjs --test tests/host/probe.test.mts
+        run: node --experimental-strip-types --no-warnings --import ./tests/host/ts-resolve.mjs --test tests/host/probe.test.mts tests/host/gate-layer.test.mts

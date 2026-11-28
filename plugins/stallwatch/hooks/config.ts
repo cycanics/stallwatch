@@ -1,10 +1,11 @@
 // The settings, globally and per agent. Pure.
 //
 // Globally they are the plugin's own `userConfig` rows (/config). Per agent
-// they are overrides kept by the watcher, for the main conversation, for one
-// agent by id, or for every agent of a type (`general-purpose`, `Explore`...).
-// An agent's settings are the global ones, then its type's, then (for the
-// main conversation) main's, then its own.
+// they are overrides kept by the watcher, for every agent of this
+// conversation, for the main agent alone, for one agent by id, or for every
+// agent of a type (`general-purpose`, `Explore`...). An agent's settings are
+// the global ones, then this conversation's, then its type's, then (for the
+// main agent) main's, then its own.
 
 import type { Config } from './state'
 import { clamp } from './util'
@@ -74,12 +75,13 @@ export const PER_AGENT: readonly (keyof Options)[] = [
   'stop_stalled_subagents',
 ]
 
-export type Scope = { kind: 'global' } | { kind: 'main' } | { kind: 'agent'; id: string } | { kind: 'type'; name: string }
+export type Scope = { kind: 'global' } | { kind: 'session' } | { kind: 'main' } | { kind: 'agent'; id: string } | { kind: 'type'; name: string }
 
 export type Override = Partial<Record<keyof Options, number | string | boolean>>
 
 export type Overrides = {
-  main?: Override
+  session?: Override // every agent of this conversation
+  main?: Override // the main agent alone
   agents: Record<string, Override>
   types: Record<string, Override>
 }
@@ -104,6 +106,7 @@ export function readOverrides(raw: unknown): Overrides {
     }
     return c
   }
+  if (r.session) out.session = clean(r.session)
   if (r.main) out.main = clean(r.main)
   for (const [k, v] of Object.entries(r.agents ?? {})) out.agents[k] = clean(v)
   for (const [k, v] of Object.entries(r.types ?? {})) out.types[k] = clean(v)
@@ -111,6 +114,7 @@ export function readOverrides(raw: unknown): Overrides {
 }
 
 function slot(ov: Overrides, s: Scope): Override | undefined {
+  if (s.kind === 'session') return ov.session
   if (s.kind === 'main') return ov.main
   if (s.kind === 'agent') return ov.agents[s.id]
   if (s.kind === 'type') return ov.types[s.name]
@@ -119,7 +123,8 @@ function slot(ov: Overrides, s: Scope): Override | undefined {
 
 export function setOverride(ov: Overrides, s: Scope, key: keyof Options, value: number | string | boolean): Overrides {
   const next = readOverrides(ov)
-  if (s.kind === 'main') next.main = { ...next.main, [key]: value }
+  if (s.kind === 'session') next.session = { ...next.session, [key]: value }
+  else if (s.kind === 'main') next.main = { ...next.main, [key]: value }
   else if (s.kind === 'agent') next.agents[s.id] = { ...next.agents[s.id], [key]: value }
   else if (s.kind === 'type') next.types[s.name] = { ...next.types[s.name], [key]: value }
   return next
@@ -127,7 +132,13 @@ export function setOverride(ov: Overrides, s: Scope, key: keyof Options, value: 
 
 export function clearOverride(ov: Overrides, s: Scope): Overrides {
   const next = readOverrides(ov)
-  if (s.kind === 'main') delete next.main
+  if (s.kind === 'session') {
+    // the conversation's reset forgets every override of it
+    delete next.session
+    delete next.main
+    next.agents = {}
+    next.types = {}
+  } else if (s.kind === 'main') delete next.main
   else if (s.kind === 'agent') delete next.agents[s.id]
   else if (s.kind === 'type') delete next.types[s.name]
   return next
@@ -137,10 +148,10 @@ export function overrideOf(ov: Overrides, s: Scope): Override | undefined {
   return slot(ov, s)
 }
 
-// The settings of one agent: global, then its type's, then main's (for the
-// main conversation), then its own.
+// The settings of one agent: global, then this conversation's, then its
+// type's, then main's (for the main agent), then its own.
 export function effectiveOptions(global: Options, ov: Overrides, who: { agentId?: string; type?: string }): Options {
-  const layers: (Override | undefined)[] = [who.type ? ov.types[who.type] : undefined, who.agentId ? undefined : ov.main, who.agentId ? ov.agents[who.agentId] : undefined]
+  const layers: (Override | undefined)[] = [ov.session, who.type ? ov.types[who.type] : undefined, who.agentId ? undefined : ov.main, who.agentId ? ov.agents[who.agentId] : undefined]
   return Object.assign({}, global, ...layers.filter((l): l is Override => !!l)) as Options
 }
 
@@ -151,7 +162,7 @@ export function toConfig(o: Partial<Options>): Config {
     quietMs: clamp(Number(o.quiet_secs) || 180, 10, 86400) * 1000,
     waitQuietMs: clamp(Number(o.wait_quiet_secs) || 600, 30, 86400) * 1000,
     recheckCapMs: clamp(Number(o.recheck_cap_secs) || 300, 30, 86400) * 1000,
-    minGapMs: clamp(Number(o.min_gap_secs) || 300, 0, 86400) * 1000,
+    minGapMs: o.min_gap_secs === 0 ? 0 : clamp(Number(o.min_gap_secs) || 300, 0, 86400) * 1000,
     probeMs: o.probe_secs === 0 ? 0 : clamp(Number(o.probe_secs) || 10, 2, 300) * 1000,
     probeRecheckMs: clamp(Number(o.probe_recheck_secs) || 60, 10, 3600) * 1000,
     busyCheckMs: clamp(Number(o.busy_check_secs) || 1800, 60, 86400) * 1000,

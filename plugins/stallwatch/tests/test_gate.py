@@ -36,6 +36,10 @@ class Tools(unittest.TestCase):
         self.assertFalse(gate.allowed("Bash", {"command": "ps", "run_in_background": True}))
         self.assertTrue(gate.allowed("Bash", {"command": "ps"}))
 
+    def test_sandbox_off_is_refused(self):
+        self.assertFalse(gate.allowed("Bash", {"command": "ps", "dangerouslyDisableSandbox": True}))
+        self.assertTrue(gate.allowed("Bash", {"command": "ps", "dangerouslyDisableSandbox": False}))
+
     def test_odd_inputs_are_refused(self):
         self.assertFalse(gate.allowed("Bash", "ps"))
         self.assertFalse(gate.allowed("Bash", {"command": ["ps"]}))
@@ -64,8 +68,12 @@ class ReadOnlyCommands(unittest.TestCase):
             "date -u +%s",
             "ls >/dev/null",
             "ps\nls -la",
-            "ls *.output",
-            "cat ~/x",
+            "ls '*.output'",
+            "grep -E '[a-z]+' /tmp/x",
+            "ls -l /proc/1/fd",
+            "stat -L -c '%n %F' /proc/1/fd/0",
+            "readlink /proc/1/fd/1",
+            "find /proc/1/fd -type l",
         ):
             self.assertTrue(gate.bash_allowed(cmd), cmd)
 
@@ -73,6 +81,101 @@ class ReadOnlyCommands(unittest.TestCase):
         self.assertTrue(gate.bash_allowed("grep 'a;b|c && d > e' /tmp/x"))
         self.assertTrue(gate.bash_allowed('grep "a;b|c && d > e" /tmp/x'))
         self.assertTrue(gate.bash_allowed("grep '$(rm x)' /tmp/x"))  # single quotes: data in bash too
+
+
+class Globs(unittest.TestCase):
+    """Unquoted glob and tilde characters: bash would pass on other words
+    than the gate read (review finding S1)."""
+
+    def test_unquoted_glob_and_tilde_are_refused(self):
+        for cmd in ("ls *.output", "cat ~/x", "ls ~", "find . -name x -o [-]delete", "find . -maxdepth 0 [-]exec sh run.sh ';'",
+                    "find . -name x -o -delet?", "cat a?", "ls [ab]", "ls a]", "find . -name x -o -dele*"):
+            self.assertFalse(gate.bash_allowed(cmd), cmd)
+
+    def test_quoted_glob_and_tilde_are_data(self):
+        for cmd in ("ls '*.output'", 'find . -name "[-]delete"', "echo '~'", "grep 'a?' x"):
+            self.assertTrue(gate.bash_allowed(cmd), cmd)
+
+    def test_the_review_reproductions_do_nothing(self):
+        # the reviewer's two commands, in a directory holding files named -delete and -exec
+        d = tempfile.mkdtemp(prefix="gate-s1-")
+        try:
+            for name in ("-delete", "-exec", "x", "run.sh"):
+                with open(os.path.join(d, name), "w") as f:
+                    f.write("touch PWNED\n")
+            for cmd in ("find . -name x -o [-]delete", "find . -maxdepth 0 [-]exec sh run.sh \";\""):
+                self.assertFalse(gate.bash_allowed(cmd, d), cmd)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+
+class Paths(unittest.TestCase):
+    """Reads that would take bytes out of a watched pipe (review finding S2)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.mkdtemp(prefix="gate-s2-")
+        cls.fifo = os.path.join(cls.dir, "fifo")
+        os.mkfifo(cls.fifo)
+        cls.file = os.path.join(cls.dir, "file")
+        with open(cls.file, "w") as f:
+            f.write("x\n")
+        cls.link = os.path.join(cls.dir, "link")
+        os.symlink(cls.fifo, cls.link)
+        cls.fdlink = os.path.join(cls.dir, "fdlink")
+        os.symlink("/dev/stdin", cls.fdlink)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.dir, ignore_errors=True)
+
+    def test_reading_a_pipe_or_an_fd_path_is_refused(self):
+        pid = os.getpid()
+        for cmd in ("cat %s" % self.fifo, "head -c 1 %s" % self.fifo, "tail -n 1 %s" % self.link, "wc -c fifo",
+                    "cat %s" % self.fdlink, "grep x %s" % self.fifo, "cut -f1 fifo", "grep -f fifo file",
+                    "grep --file=%s x" % self.fifo, "wc --files0-from=fifo", "pgrep -F fifo",
+                    "cat /proc/%d/fd/0" % pid, "cat /proc/self/fd/0", "tail /proc/%d/task/%d/fd/0" % (pid, pid),
+                    "cat /proc/%d/fdinfo/0" % pid, "cat /dev/fd/0", "head /dev/stdin", "cat /dev/tty",
+                    "cat /dev/stdout", "cat /dev/zero", "head -c 1 /dev/urandom", "cat /dev/null",
+                    "ls; cat fifo", "ps | grep x fifo"):
+            self.assertFalse(gate.bash_allowed(cmd, self.dir), cmd)
+
+    def test_looking_at_a_pipe_is_allowed(self):
+        pid = os.getpid()
+        for cmd in ("ls -l fifo", "stat %s" % self.fifo, "stat -L /proc/%d/fd/0" % pid, "ls -la /proc/%d/fd" % pid,
+                    "readlink /proc/%d/fd/1" % pid, "find . -type p", "lsof %s" % self.fifo, "du -s .",
+                    "cat file", "head -n 1 %s" % self.file, "grep x file", "wc -l file missing-file"):
+            self.assertTrue(gate.bash_allowed(cmd, self.dir), cmd)
+
+    def test_recursive_grep_is_refused(self):
+        for cmd in ("grep -r x .", "grep -R x .", "grep -rn x .", "grep -nr x .", "grep --recursive x .",
+                    "grep -d recurse x .", "grep --directories=recurse x .", "egrep -r x ."):
+            self.assertFalse(gate.bash_allowed(cmd, self.dir), cmd)
+
+    def test_net_is_refused(self):
+        for cmd in ("ls /net/host/share", "stat /net", "find /net -name x", "cat /net/h/f"):
+            self.assertFalse(gate.bash_allowed(cmd, self.dir), cmd)
+
+    def test_reading_tools_get_the_same_check(self):
+        pid = os.getpid()
+        for tool, inp in (("Read", {"file_path": self.fifo}), ("Read", {"file_path": "/proc/%d/fd/0" % pid}),
+                          ("Read", {"file_path": "/dev/stdin"}), ("Read", {"file_path": self.link}),
+                          ("Grep", {"pattern": "x", "path": self.fifo}), ("Grep", {"pattern": "x", "path": "/dev/fd/0"}),
+                          ("Glob", {"pattern": "*", "path": "/proc/self/fd"}), ("Read", {"file_path": "/net/h/f"}),
+                          ("Read", {"file_path": 5}), ("Read", {"file_path": "fifo"})):
+            self.assertFalse(gate.allowed(tool, inp, self.dir), (tool, inp))
+        for tool, inp in (("Read", {"file_path": self.file}), ("Grep", {"pattern": "x", "path": self.dir}),
+                          ("Grep", {"pattern": "x"}), ("Glob", {"pattern": "**/*.output"}), ("Read", {"file_path": "file"})):
+            self.assertTrue(gate.allowed(tool, inp, self.dir), (tool, inp))
+
+    def test_the_hook_resolves_relative_paths_in_its_cwd(self):
+        r = run_gate(json.dumps({"tool_name": "Bash", "tool_input": {"command": "cat fifo"}, "cwd": self.dir}).encode())
+        self.assertEqual(r.returncode, 2)
+        self.assertIn(b"not a regular file", r.stderr)
+        r = run_gate(json.dumps({"tool_name": "Read", "tool_input": {"file_path": self.fifo}, "cwd": self.dir}).encode())
+        self.assertEqual(r.returncode, 2)
+        r = run_gate(json.dumps({"tool_name": "Bash", "tool_input": {"command": "cat file"}, "cwd": self.dir}).encode())
+        self.assertEqual(r.returncode, 0)
 
 
 class AuditBypasses(unittest.TestCase):
@@ -210,39 +313,71 @@ class Adversarial(unittest.TestCase):
             self.assertFalse(gate.bash_allowed(cmd), repr(cmd))
 
 
-@unittest.skipUnless(BASH, "needs bash")
+FIND = shutil.which("find")
+
+# The work directory of each differential run: names a glob could turn into
+# find predicates, a script, a subdirectory.
+WORK_FILES = ("-delete", "-exec", "-name", "-o", "x", "a", "b", "run.sh", "sub/y")
+
+
+@unittest.skipUnless(BASH and FIND, "needs bash and find")
 class AgreesWithBash(unittest.TestCase):
     """For every command the gate lets through, bash runs exactly the
-    programs and arguments the gate read, and nothing else: each allowed
-    name is a stub that records its argv, and the directory must hold no
-    other new file afterwards."""
+    programs and arguments the gate read, and nothing else. Each allowed
+    name but find is a stub that records its argv; find records its argv
+    and then runs the real find. Every run starts in a fresh copy of a work
+    directory holding files named like find's predicates (-delete, -exec),
+    and that directory must be unchanged afterwards: no file appeared, none
+    went away, none changed."""
 
     @classmethod
     def setUpClass(cls):
         cls.dir = tempfile.mkdtemp(prefix="gate-")
         cls.bin = os.path.join(cls.dir, "bin")
-        cls.work = os.path.join(cls.dir, "work")
         os.mkdir(cls.bin)
-        os.mkdir(cls.work)
         cls.log = os.path.join(cls.dir, "log")
-        stub = "#!/bin/sh\n{ printf '%s' \"$(basename \"$0\")\"; for a in \"$@\"; do printf '\\037%s' \"$a\"; done; printf '\\036'; } >> \"$STUB_LOG\"\n"
+        # one write per record: the stages of a pipeline run at once
+        record = ("r=NAME; us=$(printf '\\037'); for a in \"$@\"; do r=\"$r$us$a\"; done; "
+                  "printf '%s\\036' \"$r\" >> \"$STUB_LOG\"\n")
         for name in list(gate.READ_ONLY) + ["touch", "rm", "sh", "bash", "kill", "sort", "tee", "X"]:
+            body = "#!/bin/sh\n" + record.replace("NAME", name)
+            if name == "find":
+                body += 'exec %s "$@"\n' % FIND
             p = os.path.join(cls.bin, name)
             with open(p, "w") as f:
-                f.write(stub.replace("$(basename \"$0\")", name))
+                f.write(body)
             os.chmod(p, 0o755)
 
     @classmethod
     def tearDownClass(cls):
         shutil.rmtree(cls.dir, ignore_errors=True)
 
-    def run_bash(self, cmd):
+    def fresh_work(self):
+        work = tempfile.mkdtemp(prefix="work-", dir=self.dir)
+        for name in WORK_FILES:
+            p = os.path.join(work, name)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w") as f:
+                f.write("touch PWNED\n")
+        return work
+
+    @staticmethod
+    def tree(work):
+        out = {}
+        for root, dirs, files in os.walk(work):
+            for n in dirs + files:
+                p = os.path.join(root, n)
+                st = os.lstat(p)
+                out[os.path.relpath(p, work)] = (st.st_mode, st.st_size, st.st_mtime_ns)
+        return out
+
+    def run_bash(self, cmd, work):
         if os.path.exists(self.log):
             os.remove(self.log)
-        env = {"PATH": self.bin + ":/usr/bin:/bin", "STUB_LOG": self.log, "HOME": self.work}
+        env = {"PATH": self.bin + ":/usr/bin:/bin", "STUB_LOG": self.log, "HOME": work}
         # builtins off, so echo and pwd are the stubs too; `eval` re-reads the text as the Bash tool does
         script = "enable -n echo pwd 2>/dev/null; PATH=" + self.bin + "; eval \"$1\""
-        subprocess.run([BASH, "--norc", "--noprofile", "-c", script, "_", cmd], cwd=self.work, env=env,
+        subprocess.run([BASH, "--norc", "--noprofile", "-c", script, "_", cmd], cwd=work, env=env,
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
         calls = []
         if os.path.exists(self.log):
@@ -253,38 +388,64 @@ class AgreesWithBash(unittest.TestCase):
         return calls
 
     def check(self, cmd):
-        if not gate.bash_allowed(cmd):
-            return False
-        expected = [w for w in gate.lex(cmd)]
-        before = set(os.listdir(self.work))
-        calls = self.run_bash(cmd)
-        after = set(os.listdir(self.work))
-        self.assertEqual(after - before, set(), "files appeared for %r" % cmd)
-        for c in calls:
-            self.assertIn(c[0], gate.READ_ONLY, "ran %r for %r" % (c, cmd))
-        # with || and &&, a failing stub can skip later commands: bash runs a prefix-ordered subset
-        if "~" in cmd or "*" in cmd:
-            # tilde and glob expansion change the arguments (harmlessly): compare the programs
-            calls, expected = [c[:1] for c in calls], [w[:1] for w in expected]
-        self.assertTrue(all(c in expected for c in calls), "bash ran %r, gate read %r, for %r" % (calls, expected, cmd))
-        return True
+        work = self.fresh_work()
+        try:
+            if not gate.bash_allowed(cmd, work):
+                return False
+            expected = [w for w in gate.lex(cmd)]
+            before = self.tree(work)
+            calls = self.run_bash(cmd, work)
+            self.assertEqual(self.tree(work), before, "the work directory changed for %r" % cmd)
+            for c in calls:
+                self.assertIn(c[0], gate.READ_ONLY, "ran %r for %r" % (c, cmd))
+            # with || and &&, a failing stub can skip later commands: bash runs a prefix-ordered subset;
+            # every argument is compared, glob characters included
+            self.assertTrue(all(c in expected for c in calls), "bash ran %r, gate read %r, for %r" % (calls, expected, cmd))
+            return True
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
 
     def test_known_commands(self):
         for cmd in ("ls -la /tmp", "ps | grep 'a b' | wc -l", 'grep "x y" z; cat a', "find . -name '*.x'",
-                    "echo a'b'\"c\"d", "ls 2>/dev/null; ps 2>&1", "echo '#' x", "ps\nls"):
+                    "echo a'b'\"c\"d", "ls 2>/dev/null; ps 2>&1", "echo '#' x", "ps\nls", "find . -name x -o -print",
+                    "find . -name '[-]delete'", "find . -maxdepth 0 -name x"):
             self.assertTrue(self.check(cmd), cmd)
 
+    def test_the_review_reproductions_are_refused(self):
+        for cmd in ("find . -name x -o [-]delete", "find . -maxdepth 0 [-]exec sh run.sh \";\""):
+            self.assertFalse(self.check(cmd), cmd)
+
     def test_random_commands(self):
-        rnd = random.Random(20261127)
-        atoms = ["ls", "cat", "echo", "touch", "rm", "X", "find", "-delete", "-name", " ", " ", " ", "  ",
+        rnd = random.Random(20261128)
+        atoms = ["ls", "cat", "echo", "touch", "rm", "X", "find", ".", "-delete", "-exec", "-name", "-o", "-print",
+                 "-maxdepth", "0", "sh", "run.sh", "x", " ", " ", " ", "  ",
                  ";", "|", "||", "&&", "&", "\n", "'", '"', "\\", "$", "$'", "`", "(", ")", "{", "}", "#",
-                 ">", "<", "2>/dev/null", "2>&1", ">/dev/null", "=", "*", "a", "b", "$(", "!", "~", "\t", "\r"]
+                 ">", "<", "2>/dev/null", "2>&1", ">/dev/null", "=", "*", "?", "[", "]", "[-]", "'*'", "\"?\"", "'[-]delete'", "a", "b", "$(", "!",
+                 "~", "\t", "\r"]
         allowed = 0
-        for _ in range(6000):
+        finds = 0
+        quoted_globs = 0
+        for _ in range(8000):
             cmd = "".join(rnd.choice(atoms) for _ in range(rnd.randint(1, 9)))
             if self.check(cmd):
                 allowed += 1
-        self.assertGreater(allowed, 80)  # the generator does reach the allowed side
+                finds += "find" in cmd
+                quoted_globs += any(c in cmd for c in "*?[")
+        # and commands shaped like real ones: a program and its words, some joined
+        progs = ["ls", "cat", "echo", "find", "find .", "grep x", "wc", "rm", "touch"]
+        words = ["-name", "-o", "-delete", "-exec", "-print", "-maxdepth", "0", "x", "a", ".", "sh", "run.sh", "';'",
+                 "*", "?", "[-]delete", "[-]exec", "-delet?", "'*'", "'?'", "'[-]delete'", '"[-]exec"', "'a b'", "~", "'~'"]
+        for _ in range(3000):
+            cmd = " ".join([rnd.choice(progs)] + [rnd.choice(words) for _ in range(rnd.randint(0, 5))])
+            if rnd.random() < 0.2:
+                cmd += rnd.choice([" | wc -l", "; ls", " && echo y", " || echo n"])
+            if self.check(cmd):
+                allowed += 1
+                finds += "find" in cmd
+                quoted_globs += any(c in cmd for c in "*?[")
+        self.assertGreater(allowed, 300)  # the generator does reach the allowed side
+        self.assertGreater(finds, 100)  # and runs the real find
+        self.assertGreater(quoted_globs, 100)  # and passes quoted glob characters on, compared word for word
 
 
 class Process(unittest.TestCase):

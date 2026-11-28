@@ -4,6 +4,7 @@ export type Call = {
   id: string
   name: string
   summary: string
+  command?: string // a Bash call's whole command, whitespace collapsed: matched against the tool shells
   since: number // ms
 }
 
@@ -11,6 +12,7 @@ export type WaitTask = {
   id: string
   type: string // shell, monitor, subagent, workflow
   description: string
+  command?: string // a shell task's whole command, whitespace collapsed
   since: number // ms: when the agent went idle waiting for it
 }
 
@@ -32,7 +34,14 @@ export type AgentState = {
   limitTold: boolean // the check limit was reported
   calls: Map<string, Call> // tool calls started and not yet answered
   waiting: Map<string, WaitTask> // background work in flight when its turn ended: it rests until that reports
+  owned: Set<string> // ids of the background tasks its own calls started (shells, monitors, subagents)
+  parent?: string // key of the agent that spawned it ('main' or an id), from the roster; undefined: not known yet
+  status?: string // its roster status (running, idle, completed...), when known
+  rostered: boolean // the roster has listed it at least once
 }
+
+// Roster statuses of an agent that has ended: it is never told or checked.
+export const ENDED = new Set(['completed', 'failed', 'killed'])
 
 export type Config = {
   quietMs: number
@@ -53,7 +62,7 @@ export type Config = {
 export const MAIN = 'main'
 
 export function newState(key: string, now: number, agentId?: string): AgentState {
-  return { key, agentId, busy: false, lastAct: now, nextCheckAt: 0, checking: false, checks: 0, tokens: 0, streak: 0, limitTold: false, calls: new Map(), waiting: new Map() }
+  return { key, agentId, busy: false, lastAct: now, nextCheckAt: 0, checking: false, checks: 0, tokens: 0, streak: 0, limitTold: false, calls: new Map(), waiting: new Map(), owned: new Set(), rostered: false }
 }
 
 // The streak of model checks this one is part of: the same quiet wait as

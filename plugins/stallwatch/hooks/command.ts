@@ -15,11 +15,12 @@ export type Command =
   | { kind: 'error'; message: string }
 
 // Words, minus the scope flags. With none, a command is local to this
-// conversation (its main agent); `--global` is the plugin's own settings,
-// `--agent <id>` one agent of this session, `--type <name>` every agent of a
-// type in this session.
+// conversation: every agent of it, the main one and its subagents; `--main`
+// is the main agent alone, `--global` the plugin's own settings, `--agent
+// <id>` one agent of this session, `--type <name>` every agent of a type in
+// this session.
 function takeScope(words: string[]): { scope: Scope; rest: string[] } | { error: string } {
-  let scope: Scope = { kind: 'main' }
+  let scope: Scope = { kind: 'session' }
   const rest: string[] = []
   for (let i = 0; i < words.length; i++) {
     const w = words[i] as string
@@ -54,6 +55,7 @@ export function parseCommand(args: string): Command {
   if (scope.kind !== 'global' && !PER_AGENT.includes(k)) return { kind: 'error', message: `${key} is global only: add --global` }
   const spec = OPTIONS[k]
   const raw = rest.slice(2).join(' ')
+  if (k === 'on_stalled' && raw !== '' && !raw.startsWith('/')) return { kind: 'error', message: 'on_stalled is an absolute path (or empty for none)' }
   if (spec.type === 'string') return { kind: 'set', scope, key: k, value: raw }
   if (raw === '') return { kind: 'error', message: `${key} needs a value` }
   if (spec.type === 'boolean') {
@@ -68,7 +70,10 @@ export function parseCommand(args: string): Command {
 }
 
 export function scopeName(s: Scope): string {
-  return s.kind === 'global' ? 'globally' : s.kind === 'main' ? 'for this conversation' : s.kind === 'agent' ? `for agent ${s.id}` : `for agents of type ${s.name}`
+  if (s.kind === 'global') return 'globally'
+  if (s.kind === 'session') return 'for this conversation (every agent of it)'
+  if (s.kind === 'main') return 'for the main agent of this conversation'
+  return s.kind === 'agent' ? `for agent ${s.id}` : `for agents of type ${s.name}`
 }
 
 export function helpText(): string {
@@ -79,11 +84,12 @@ export function helpText(): string {
   return [
     '/stallwatch [status] | on | off | set <option> <value> | reset | help   [scope]',
     '',
-    'Scope: none = local to this conversation (this session; gone with it, back if it is resumed).',
-    '  --agent <id> = one agent of this session, --type <name> = every agent of a type in this session,',
-    '  --global = the plugin\'s own /config rows: every session, persists, reloads the watcher.',
-    'An agent\'s settings are the global ones, then its type\'s, then this conversation\'s (main agent only), then its own.',
-    '/stallwatch off --agent <id> stops watching one agent; reset [--agent <id>] forgets overrides.',
+    'Scope: none = local to this conversation, every agent of it (kept with its session id: /clear starts',
+    '  a conversation without them, resuming this one brings them back).',
+    '  --main = the main agent alone, --agent <id> = one agent, --type <name> = every agent of a type,',
+    '  all in this conversation; --global = the plugin\'s own /config rows: every session, persists, reloads the watcher.',
+    'An agent\'s settings are the global ones, then this conversation\'s, then its type\'s, then --main\'s (main agent only), then its own.',
+    '/stallwatch off stops watching every agent of this conversation; off --agent <id> one agent; reset forgets every override of this conversation.',
     '',
     'Options:',
     ...rows,
@@ -131,8 +137,10 @@ export function statusText(enabled: boolean, cfg: Config, ov: Overrides, agents:
     ...notes,
   ]
   const own: string[] = []
+  const sessionO = showOverride(overrideOf(ov, { kind: 'session' }))
+  if (sessionO) own.push(`  every agent: ${sessionO}`)
   const mainO = showOverride(overrideOf(ov, { kind: 'main' }))
-  if (mainO) own.push(`  this conversation (main agent): ${mainO}`)
+  if (mainO) own.push(`  main agent: ${mainO}`)
   for (const [t, o] of Object.entries(ov.types)) if (showOverride(o)) own.push(`  type ${t}: ${showOverride(o)}`)
   for (const [id, o] of Object.entries(ov.agents)) if (showOverride(o)) own.push(`  agent ${id}: ${showOverride(o)}`)
   if (own.length > 0) lines.push('Overrides (this conversation):', ...own)
