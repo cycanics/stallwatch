@@ -9,7 +9,7 @@
   "plugins": [
     {
       "name": "stallwatch",
-      "description": "Notices when a Claude agent waits on a process that has gone idle, has a read-only subagent diagnose it, and tells the agent",
+      "description": "Nudges Claude Code agents stuck on a hung command.",
       "author": {
         "name": "cycanics"
       },

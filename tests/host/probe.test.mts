@@ -190,7 +190,7 @@ test(`[${KIND}] raw tool output (diagnostic)`, { skip: KIND !== 'darwin' || !pro
     const mine = String(ps.stdout).split('\n').filter(l => l.includes('nomatch') || l.includes('yes'))
     console.error('ps:\n' + mine.join('\n'))
     const pids = mine.map(l => l.trim().split(/\s+/)[0]).join(',')
-    for (const argv of [['lsof', '-nP', '-a', '-p', pids, '-d', '0,1', '-F', 'ftdn'], ['python3', host.helper, ...pids.split(',')], ['nettop', '-L', '1', '-n', '-x', '-m', 'tcp', '-J', 'bytes_in']]) {
+    for (const argv of [['lsof', '-nP', '-a', '-p', pids, '-d', '0,1', '-F', 'ftdn'], ['python3', '-I', host.helper, ...pids.split(',')], ['nettop', '-L', '1', '-n', '-x', '-m', 'tcp', '-J', 'bytes_in']]) {
       const r: any = await $.process.run(argv, { timeoutMs: 15000 }).catch(e => ({ exitCode: -1, stdout: '', stderr: String(e) }))
       console.error(`${argv.join(' ')} -> ${r.exitCode}\n${String(r.stdout).split('\n').slice(0, 40).join('\n')}\n${r.stderr}`)
     }

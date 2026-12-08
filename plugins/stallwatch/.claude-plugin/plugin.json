@@ -1,6 +1,6 @@
 {
   "name": "stallwatch",
-  "description": "Notices when a Claude agent is waiting on a process that has gone idle (a hung command, a silent monitor or script, a stuck subagent), has a read-only subagent diagnose it from the agent's own conversation, and tells the agent (and an optional command)",
+  "description": "Nudges Claude Code agents stuck on a hung command.",
   "version": "0.1.0",
   "author": {
     "name": "cycanics",

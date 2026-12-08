@@ -766,7 +766,9 @@ function notes(): string[] {
   const out: string[] = []
   if (run.offReason) out.push(run.offReason)
   if (run.off) return out
-  if (run.platform === 'linux') out.push('Probe: Linux (/proc, ss, stat).')
+  if (run.platform !== 'other' && !run.host)
+    out.push(`Probe: unavailable. It could not start on ${run.platform === 'darwin' ? 'macOS' : 'Linux'}: the Claude Code process id was not found (no CLAUDE_PID), so every check uses the model.`)
+  else if (run.platform === 'linux') out.push('Probe: Linux (/proc, ss, stat).')
   else if (run.platform === 'darwin') out.push('Probe: macOS (ps, proc_pid_rusage, nettop, lsof). No read/write call byte counts here: a quiet pipeline goes to the model.')
   else out.push('Probe: none on this platform; every check uses the model (model_only_platforms).')
   if (run.host && !run.host.tasksDir) out.push('Output files of tool calls: not found, so moving output is not seen.')
@@ -919,7 +921,7 @@ export const register: Register = (on, options) => {
           python: 'python3',
           helper: run.root + '/scripts/darwin-rusage.py',
         }
-      }
+      } else log($, 'stallwatch: the probe could not start (no Claude Code process id): every check uses the model')
     }
     try {
       run.checker = (await $.agent.register(checkerSpec(run.root, String(o.check_model ?? 'haiku')) as any))?.agent ?? ''

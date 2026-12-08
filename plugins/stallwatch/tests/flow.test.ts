@@ -39,6 +39,8 @@ type World = {
   files: () => { name: string; kind: string; size: number; mtimeMs: number }[] // the tasks dir
   onHandler?: () => void // runs while on_stalled runs
   onSpawn?: () => void // runs while the checker works
+  claudePid: string // CLAUDE_PID in the hook environment; '' = not there
+  selfStat: string // /proc/self/stat, ownPid's fallback; '' = none (macOS)
 }
 
 // Lets every pending continuation run: a chain of resolved promises, long
@@ -51,13 +53,14 @@ function harness(opts: Partial<typeof OPTS> = {}, w: Partial<World> = {}) {
   const world: World = {
     sysname: 'Linux', version: '2.1.332', python: true, busy: false, verdict: 'stalled', summary: 'cat waits on a fifo nobody writes', roster: [], handlerExit: 1,
     silent: false, early: false, sessionId: 'sess-1', appendDeny: false,
-    ps: `100 1 claude\n200 100 ${wrapped(FIFO)}\n201 200 cat\n`, fdLinks: '', files: () => [], ...w,
+    ps: `100 1 claude\n200 100 ${wrapped(FIFO)}\n201 200 cat\n`, fdLinks: '', files: () => [], claudePid: '100', selfStat: '', ...w,
   }
   let now = 1_000_000
   internals.setClock(() => now)
   const seen = {
     forks: [] as any[], registered: [] as any[], timers: [] as (() => void)[], gateRuns: [] as any[], submits: [] as string[], sends: [] as any[], aborts: [] as any[],
     appends: [] as any[], agentCalls: [] as any[], toasts: [] as string[], logs: [] as string[], order: [] as string[], handlers: 0, every: 0, lists: 0, ps: 0,
+    runs: [] as string[][],
   }
   let cpu = 0
   const store = new Map<string, unknown>()
@@ -107,8 +110,9 @@ function harness(opts: Partial<typeof OPTS> = {}, w: Partial<World> = {}) {
     },
     plugin: { root: '/plugin', name: 'stallwatch' },
     process: {
-      hookEnv: async () => ({ CLAUDE_PID: '100' }),
+      hookEnv: async () => (world.claudePid ? { CLAUDE_PID: world.claudePid } : {}),
       run: async (argv: string[], opts?: any) => {
+        seen.runs.push(argv.map(String))
         const cmd = argv[0]
         if (cmd === 'python3' && argv.some(a => String(a).endsWith('stallwatch-gate.py'))) {
           const input = JSON.parse(String(opts?.stdin ?? '{}'))
@@ -132,6 +136,7 @@ function harness(opts: Partial<typeof OPTS> = {}, w: Partial<World> = {}) {
     },
     fs: {
       read: async (path: string) => {
+        if (path === '/proc/self/stat') return world.selfStat
         if (path.endsWith('/stat')) {
           if (world.busy) cpu += 50
           return `201 (cat) S 200 1 1 0 -1 0 0 0 0 0 ${cpu} 0 0 0 20 0 1 0 100`
@@ -581,6 +586,38 @@ test('macOS is watched with its own probe', async () => {
   expect(h.seen.every).toBe(1)
   expect(internals.run.host?.kind).toBe('darwin')
   expect(internals.run.host?.helper).toBe('/plugin/scripts/darwin-rusage.py')
+})
+
+test('macOS: the CPU and disk helper runs isolated, python3 -I, as the gate does', async () => {
+  const h = harness({}, { sysname: 'Darwin' })
+  await h.start()
+  await mainOnFifo(h)
+  h.advance(200_000)
+  await h.tick()
+  const helper = h.seen.runs.filter(a => a.some(x => x.endsWith('darwin-rusage.py')))
+  expect(helper.length).toBeGreaterThan(0)
+  for (const a of helper) expect(a.slice(0, 3)).toEqual(['python3', '-I', '/plugin/scripts/darwin-rusage.py'])
+})
+
+test('the status says when the probe could not start, and every check then goes to the model', async () => {
+  for (const sysname of ['Darwin', 'Linux']) {
+    const h = harness({}, { sysname, claudePid: '' })
+    await h.start()
+    expect(internals.run.host).toBeUndefined()
+    const text = (await h.command('')).text
+    expect(text).toContain('Probe: unavailable')
+    expect(text).toContain(sysname === 'Darwin' ? 'could not start on macOS' : 'could not start on Linux')
+    expect(text).not.toContain('Probe: macOS (')
+    expect(text).not.toContain('Probe: Linux (')
+    await mainOnFifo(h)
+    h.advance(200_000)
+    await h.tick()
+    expect(h.seen.forks.length).toBe(1) // no probe: straight to the model
+  }
+  // with the pid found, the status names the probe
+  const ok = harness({}, { sysname: 'Darwin' })
+  await ok.start()
+  expect((await ok.command('')).text).toContain('Probe: macOS (')
 })
 
 test('an engine older than 2.1.326 turns the watcher off', async () => {

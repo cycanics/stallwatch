@@ -3,11 +3,14 @@ import importlib.util
 import json
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PATH = os.path.join(HERE, "..", "scripts", "stallwatch-gate.py")
@@ -176,6 +179,132 @@ class Paths(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
         r = run_gate(json.dumps({"tool_name": "Bash", "tool_input": {"command": "cat file"}, "cwd": self.dir}).encode())
         self.assertEqual(r.returncode, 0)
+
+
+class PipeReadsOfTheReAudit(unittest.TestCase):
+    """Reads of a pipe the re-audit (and the work on it) got through the gate:
+    an option argument after a later letter of a short-option word, programs
+    taken for metadata-only that open what they are given (du's list options,
+    df's operands), `link/..` folded away before link was followed, and a
+    list of files to open kept inside another file."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.mkdtemp(prefix="gate-reaudit-")
+        os.mkfifo(os.path.join(cls.dir, "fifo"))
+        os.mkdir(os.path.join(cls.dir, "sub"))
+        os.mkdir(os.path.join(cls.dir, "work"))
+        os.symlink(os.path.join(cls.dir, "sub"), os.path.join(cls.dir, "work", "link"))
+        with open(os.path.join(cls.dir, "file"), "w") as f:
+            f.write("x\n")
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.dir, ignore_errors=True)
+
+    def test_the_six_are_refused(self):
+        for cmd in ("grep -iffifo x", "grep -nf./fifo x", "pgrep -lFfifo", "du --files0-from=fifo", "du -X fifo .",
+                    "du --exclude-from=fifo ."):
+            self.assertFalse(gate.bash_allowed(cmd, self.dir), cmd)
+
+    def test_the_hook_refuses_them_too(self):
+        for cmd in ("grep -iffifo x", "du -X fifo ."):
+            r = run_gate(json.dumps({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": self.dir}).encode())
+            self.assertEqual(r.returncode, 2, cmd)
+
+    def test_the_same_class_is_refused(self):
+        for cmd in ("df fifo", "df -h ./fifo", "du -Xfifo .", "du --exclude-f=fifo .", "du --files0-from fifo",
+                    "grep -cinFffifo x", "grep -if%s/fifo x" % self.dir, "pgrep -F./fifo", "egrep -vf'fifo' x",
+                    "cat work/link/../fifo", "head %s/work/link/../fifo" % self.dir, "grep -f work/link/../fifo x",
+                    "wc --files0-from=file", "wc --files0=file", "wc --f=file", "wc --files0-from file",
+                    "date -f fifo", "date --file=fifo"):
+            self.assertFalse(gate.bash_allowed(cmd, self.dir), cmd)
+
+    def test_metadata_of_a_pipe_and_plain_files_still_pass(self):
+        for cmd in ("ls -l fifo", "stat fifo", "ls -lFfifo", "find . -type p", "lsof fifo", "du -s .", "du -X file .",
+                    "df -h .", "df", "grep -iffile x", "grep -nf./file x", "wc -l file", "cat work/link/../file",
+                    "pgrep -lf sleep", "ps -o pid,args"):
+            self.assertTrue(gate.bash_allowed(cmd, self.dir), cmd)
+
+    def test_every_letter_of_a_short_option_word_is_followed(self):
+        # for every program that may open what it names, a pipe after any
+        # letter of an option word is refused, whatever the letters
+        letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+        opening = [p for p in gate.READ_ONLY if p not in gate.NEVER_OPENS]
+        self.assertGreaterEqual(len(opening), 10)
+        for prog in opening:
+            for a in letters:
+                for rest in ("fifo", a + "fifo", "in" + a + "./fifo", a + "F" + self.dir + "/fifo"):
+                    cmd = "%s -%s%s" % (prog, a, rest)
+                    self.assertFalse(gate.bash_allowed(cmd, self.dir), cmd)
+
+
+def help_options(prog):
+    """The long options a program's --help names (GNU tools; none on BSD)."""
+    try:
+        r = subprocess.run([prog, "--help"], stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    text = (r.stdout + r.stderr).decode("utf-8", "replace")
+    return sorted(set(re.findall(r"(--[a-z0-9][a-z0-9-]*)", text)) - {"--help", "--version"})
+
+
+class NeverOpensAPipe(unittest.TestCase):
+    """The gate's promise, run for real on this host's programs: for every
+    program on the list, its bare operand, every letter and digit as an
+    option (`-L fifo` and `-Lfifo`) and every long option its --help names
+    (`--opt=fifo`, `--opt fifo`), each with a FIFO whose writer is blocked
+    in open(). Whatever the gate passes is run, and the writer must still be
+    blocked afterwards: nothing the gate lets through opened the pipe. On
+    macOS (CI) the same runs against the BSD tools."""
+
+    def one(self, cmd):
+        d = tempfile.mkdtemp(prefix="gate-nopen-")
+        fifo = os.path.join(d, "fifo")
+        os.mkfifo(fifo)
+        opened = []
+
+        def writer():
+            fd = os.open(fifo, os.O_WRONLY)  # blocks until something opens the pipe to read
+            opened.append(True)
+            os.close(fd)
+
+        t = threading.Thread(target=writer, daemon=True)
+        t.start()
+        try:
+            if not gate.bash_allowed(cmd, d):
+                return None
+            try:
+                subprocess.run(gate.lex(cmd)[0], cwd=d, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=2)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            t.join(0.3)
+            return bool(opened)
+        finally:
+            if not opened:
+                rfd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)  # lets the writer go
+                t.join(5)
+                os.close(rfd)
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_nothing_passed_opens_the_pipe(self):
+        letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+        cmds = []
+        for prog in sorted(gate.READ_ONLY):
+            if not shutil.which(prog):
+                continue
+            cmds.append("%s fifo" % prog)
+            for a in letters:
+                cmds += ["%s -%s fifo" % (prog, a), "%s -%sfifo" % (prog, a)]
+            for o in help_options(prog):
+                cmds += ["%s %s=fifo" % (prog, o), "%s %s fifo" % (prog, o)]
+        with ThreadPoolExecutor(16) as ex:
+            results = list(ex.map(self.one, cmds))
+        opened = [c for c, r in zip(cmds, results) if r]
+        ran = sum(r is not None for r in results)
+        self.assertEqual(opened, [], "the gate passed commands that opened a pipe")
+        self.assertGreater(ran, 500)  # the programs that only look at names did run with the pipe
 
 
 class AuditBypasses(unittest.TestCase):

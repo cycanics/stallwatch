@@ -19,7 +19,7 @@ export type ProbeHost = {
   kind: HostKind
   root: number // pid of the Claude Code process: its tool shells are its children
   tasksDir: string // where the session's tool calls write their output; '' = unknown
-  python: string // runs the macOS helper
+  python: string // runs the macOS helper, with -I
   helper: string // path of scripts/darwin-rusage.py
 }
 
@@ -122,7 +122,8 @@ async function linuxCounters($: any, pids: number[]): Promise<Map<number, Counte
 async function darwinCounters($: any, host: ProbeHost, pids: number[]): Promise<Map<number, Counters>> {
   const procs = new Map<number, Counters>()
   if (pids.length === 0) return procs
-  const usage = parseRusage(await run($, [host.python, host.helper, ...pids.map(String)]))
+  // isolated, as the gate: no PYTHON* variable or file beside the helper changes what runs
+  const usage = parseRusage(await run($, [host.python, '-I', host.helper, ...pids.map(String)]))
   for (const pid of pids) {
     const u = usage.get(pid)
     if (u) procs.set(pid, { pid, cpu: u.cpu, rchar: 0, wchar: 0, disk: u.disk, net: new Map(), inPipe: '', outPipe: '' })

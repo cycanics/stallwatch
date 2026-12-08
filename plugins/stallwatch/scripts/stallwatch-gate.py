@@ -18,13 +18,20 @@ unquoted glob and tilde characters `* ? [ ] ~`, control characters, an
 unterminated quote) is refused, so text the lexer reads one way cannot be
 read another way by bash: every word bash passes on is the word read here.
 
-A call that reads data (Read, Grep, Glob, and cat, head, tail, grep, wc,
-cut, pgrep -F) is refused on a path that is not a regular file or a
+A call that may open what it names (Read, Grep, Glob, and every program
+on the list but those that never open a file they are named, see
+NEVER_OPENS) is refused on a path that is not a regular file or a
 directory (a FIFO, a socket, a device), or that is under /proc/*/fd,
 /proc/*/fdinfo, /dev/fd, /dev/stdin, /dev/stdout, /dev/stderr or /dev/tty:
-reading those takes bytes out of the pipes the checker is looking at, or
-unblocks their writers. Such paths are found with os.stat, never opened.
-Paths under /net (macOS's automounter) are refused for every program.
+opening those takes bytes out of the pipes the checker is looking at, or
+unblocks their writers. A path counts wherever it sits in a word: the whole
+word, the value of `--opt=value`, or the rest of a short-option word after
+any of its letters (getopt reads `-iffifo` as `-i -f fifo`). Paths are
+resolved as the kernel resolves them, symlinks before `..`, and found with
+os.stat, never opened. Options that make a program open files named inside
+another file (`wc --files0-from`) are refused: those names are not in the
+command. Paths under /net (macOS's automounter) are refused for every
+program.
 
 Kept to Python 3.8 (macOS's command line tools ship 3.9).
 """
@@ -177,22 +184,33 @@ def grep_args(args):
     return True
 
 
+def wc_args(args):
+    # `--files0-from=list` opens the files named in `list`, which this gate
+    # never sees: refused, and so is any abbreviation of it (`--f`, `--fi`).
+    return not any(a.startswith("--f") for a in args)
+
+
 # Programs that cannot change anything whatever their arguments, plus those
 # with an argument check. `sort` (-o, --output=, abbreviated --outp=,
 # --compress-program=) and `uniq` (second file argument) are left out.
 READ_ONLY = {
     "ps": any_args, "ls": any_args, "stat": any_args, "tail": any_args, "head": any_args,
-    "wc": any_args, "cat": any_args, "grep": grep_args, "egrep": grep_args, "fgrep": grep_args,
+    "wc": wc_args, "cat": any_args, "grep": grep_args, "egrep": grep_args, "fgrep": grep_args,
     "pgrep": any_args, "pstree": any_args, "readlink": any_args, "cut": any_args, "tr": any_args,
     "id": any_args, "uptime": any_args, "echo": any_args, "lsof": any_args, "pwd": any_args,
     "uname": any_args, "du": any_args, "df": any_args,
     "find": find_args, "date": date_args,
 }
 
-# The programs of the list that open the files they are given and read
-# their data. The others only look at names and metadata (ls, stat, find,
-# du, lsof, readlink), which does not touch what flows through a pipe.
-READS_DATA = {"cat", "head", "tail", "wc", "grep", "egrep", "fgrep", "cut", "pgrep"}
+# The programs of the list that never open a file they are named, by any
+# option: they look at names and metadata only (ls, stat, find with its
+# plain predicates, lsof, readlink), or take no paths at all. They may be
+# pointed at a pipe. Every other program, and any program added to the list
+# later, is taken to open whatever its words name: cat, head, tail, wc,
+# grep, cut, pgrep -F, du -X / --exclude-from / --files0-from, and df,
+# which opens each operand. tests/test_gate.py runs every option of every
+# program on the list against a FIFO with a blocked writer to keep this true.
+NEVER_OPENS = {"ps", "ls", "stat", "find", "lsof", "readlink", "pstree", "id", "uptime", "echo", "pwd", "uname", "tr"}
 
 # Paths that name another process's open files (or the reader's own, which
 # differ between this gate and the shell that runs the command): reading
@@ -204,22 +222,27 @@ NET_PATH = re.compile(r"^/net(/|$)")
 
 def candidates(word):
     """The paths a word may name: itself, what follows `=` in `--opt=value`,
-    and what follows a short option letter (`-f/dev/stdin`)."""
+    and, in a word of short options, the rest of the word after each of its
+    letters: getopt hands the rest to the first letter that takes an
+    argument, wherever it sits (`-f/dev/stdin`, `-iffifo`, `-lFfifo`)."""
     out = [word]
     if "=" in word:
         out.append(word.split("=", 1)[1])
-    if word.startswith("-") and not word.startswith("--") and len(word) > 2:
-        out.append(word[2:])
-    return [c for c in out if c]
+    if word.startswith("-") and not word.startswith("--"):
+        out.extend(word[k:] for k in range(2, len(word)))
+    return [c for c in dict.fromkeys(out) if c]
 
 
-def path_refused(word, cwd, reads):
+def path_refused(word, cwd, opens):
     """Why a word that may be a path is refused, or None. Nothing is opened:
     the type comes from os.stat, which follows links without reading."""
     for c in candidates(word):
-        full = os.path.normpath(c if os.path.isabs(c) else os.path.join(cwd, c))
-        names = [full]
-        if NET_PATH.match(full):
+        # Not normalised before it is looked up: `link/..` is the parent of
+        # where link points, which os.stat and realpath follow as the kernel
+        # does, and normpath would fold away.
+        full = c if os.path.isabs(c) else os.path.join(cwd, c)
+        names = [os.path.normpath(full)]
+        if NET_PATH.match(names[0]):
             return "a path under /net"
         try:
             names.append(os.path.realpath(full))
@@ -227,7 +250,7 @@ def path_refused(word, cwd, reads):
             pass
         if any(NET_PATH.match(n) for n in names):
             return "a path under /net"
-        if not reads:
+        if not opens:
             continue
         if any(FD_PATH.match(n) for n in names):
             return "a path that names a process's open files"
@@ -253,8 +276,9 @@ def bash_refusal(command, cwd=None):
             return "%s is not on the read-only list" % words[0]
         if not check(words[1:]):
             return "%s with these arguments" % words[0]
+        opens = words[0] not in NEVER_OPENS
         for w in words[1:]:
-            why = path_refused(w, cwd, words[0] in READS_DATA)
+            why = path_refused(w, cwd, opens)
             if why:
                 return "%s: %s" % (w, why)
     return None
